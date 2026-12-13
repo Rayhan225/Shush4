@@ -333,12 +333,10 @@ async function startServer() {
 
   app.get('/api/ice-servers', async (_req, res) => {
     const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+      { urls: 'stun:stun.cloudflare.com:3478' },
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
       { urls: 'stun:stun2.l.google.com:19302' },
-      { urls: 'stun:stun3.l.google.com:19302' },
-      { urls: 'stun:stun4.l.google.com:19302' },
-      { urls: 'stun:stun.cloudflare.com:3478' },
       { urls: 'stun:stun.relay.metered.ca:80' },
     ];
     let hasCustomTurn = false;
@@ -420,34 +418,11 @@ async function startServer() {
         // Ignore transient Metered TURN API errors
       }
     }
-    // Always include OpenRelay multi-protocol TURN fallback (UDP + TCP 80/443 + TLS 443)
-    // so calls work reliably across 4G/5G CGNAT, symmetric NAT, and strict Wi-Fi firewalls
-    // even when no dedicated TURN env vars are configured.
-    if (!hasCustomTurn) {
-      iceServers.push(
-        {
-          urls: [
-            'turn:openrelay.metered.ca:80',
-            'turn:openrelay.metered.ca:80?transport=tcp',
-            'turn:openrelay.metered.ca:443',
-            'turn:openrelay.metered.ca:443?transport=tcp',
-            'turns:openrelay.metered.ca:443?transport=tcp',
-          ],
-          username: 'openrelayproject',
-          credential: 'openrelayproject',
-        },
-        {
-          urls: [
-            'turn:standard.relay.metered.ca:80',
-            'turn:standard.relay.metered.ca:80?transport=tcp',
-            'turn:standard.relay.metered.ca:443',
-            'turns:standard.relay.metered.ca:443?transport=tcp',
-          ],
-          username: 'e8dd65b92f6dde43c1071e80',
-          credential: 'uWdWNmkhvyqTEAcO',
-        }
-      );
-    }
+    // Note: Do not inject unauthenticated or expired public TURN credentials here—
+    // rejected TURN allocations delay WebRTC ICE by 10-15s. When no custom TURN env vars
+    // are configured, Shush automatically falls back to its built-in E2E encrypted
+    // real-time WebSocket/Relay media bridge if P2P ICE is blocked by CGNAT/symmetric NAT.
+    void hasCustomTurn;
     res.json({ iceServers });
   });
 
@@ -1234,6 +1209,24 @@ async function startServer() {
           } else if (callEvent === 'invite' && callId) {
             // Buffer incoming call invite briefly (35s) in case callee is waking up or switching Wi-Fi <-> 5G
             deliverOrQueue(targetId, senderId, `call-inv-${callId}`, 'signal:receive', outFrame, 35_000);
+          }
+          return;
+        }
+
+        if (type === 'call:media') {
+          const targetId = String(msg.targetRendezvousId || '');
+          const senderId = currentConn?.rendezvousId || String(msg.fromRendezvousId || '');
+          if (!targetId || !senderId || !msg.frame) return;
+          const targetConns = activePeers.get(targetId);
+          if (targetConns && targetConns.size > 0) {
+            const outFrame = {
+              type: 'call:media',
+              fromRendezvousId: senderId,
+              frame: msg.frame,
+            };
+            for (const tc of targetConns) {
+              sendJson(tc.ws, outFrame);
+            }
           }
           return;
         }

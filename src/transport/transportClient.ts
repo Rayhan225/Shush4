@@ -189,6 +189,7 @@ type TransportListenerMap = {
   momentReact: (react: IncomingMomentReaction) => void;
   receipt: (rcpt: IncomingReceipt) => void;
   signal: (sig: IncomingSignal) => void;
+  callMedia: (msg: { fromRendezvousId: string; frame: Record<string, unknown> }) => void;
   pingTap: (ping: IncomingPingTap) => void;
   sketchEvent: (ev: IncomingSketchEvent) => void;
   watchSync: (sync: IncomingWatchSync) => void;
@@ -402,6 +403,11 @@ export class ShushTransportClient {
 
   private peerConnections = new Map<string, RTCPeerConnection>();
   private dataChannels = new Map<string, RTCDataChannel>();
+  private callActive = false;
+
+  public setCallActive(active: boolean) {
+    this.callActive = active;
+  }
 
   constructor() {
     this.mesh = new MqttMeshRelay({
@@ -544,7 +550,7 @@ export class ShushTransportClient {
     this.showActiveStatus = showActiveStatus;
     this.destroyed = false;
     this.deviceHasNetwork = detectDeviceOnline();
-    this.useSameOriginWs = !isNativeCapacitorRuntime();
+    this.useSameOriginWs = true;
 
     window.removeEventListener('online', this.onlineEventHandler);
     window.removeEventListener('offline', this.offlineEventHandler);
@@ -984,6 +990,13 @@ export class ShushTransportClient {
           callMeta: msg.callMeta as IncomingSignal['callMeta'],
         });
       }
+    } else if (type === 'call:media') {
+      const from = String(msg.fromRendezvousId || '');
+      if (!from || from === this.rendezvousId || !msg.frame) return;
+      this.listeners.callMedia?.({
+        fromRendezvousId: from,
+        frame: msg.frame as Record<string, unknown>,
+      });
     } else if (type === 'contacts:sync:result') {
       this.listeners.contactsSyncResult?.(
         (msg.blob as { ciphertext: string; iv: string; updatedAt: number } | null) || null
@@ -1614,6 +1627,42 @@ export class ShushTransportClient {
     });
   }
 
+  public sendCallMediaFrame(targetRendezvousId: string, frame: Record<string, unknown>) {
+    if (!targetRendezvousId || !this.rendezvousId) return;
+    const wireFrame: Record<string, unknown> = {
+      type: 'call:media',
+      targetRendezvousId,
+      fromRendezvousId: this.rendezvousId,
+      frame,
+    };
+
+    if (this.localBus) {
+      try {
+        this.localBus.postMessage(wireFrame);
+      } catch {
+        // Ignore
+      }
+    }
+
+    // Prefer direct DataChannel or same-origin/cloud WebSocket first (zero MQTT burst limits)
+    const dc = this.dataChannels.get(targetRendezvousId);
+    if (dc && dc.readyState === 'open') {
+      try {
+        dc.send(JSON.stringify(wireFrame));
+        return;
+      } catch {
+        // Fall through to WS / MQTT
+      }
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(wireFrame));
+      return;
+    }
+    if (this.mesh.isConnected()) {
+      this.mesh.publishToPeer(targetRendezvousId, wireFrame, { queueForOffline: false });
+    }
+  }
+
   public putEncryptedContactsBlob(syncKeyHash: string, ciphertext: string, iv: string) {
     const updatedAt = Date.now();
     this.mesh.publishSyncBlob(syncKeyHash, { ciphertext, iv, updatedAt });
@@ -1856,7 +1905,7 @@ export class ShushTransportClient {
 
   public async ensureDirectDataChannel(targetRendezvousId: string) {
     if (!targetRendezvousId || targetRendezvousId === this.rendezvousId) return;
-    if (this.powerSave || this.backgrounded) return;
+    if (this.powerSave || this.backgrounded || this.callActive) return;
     const existingDc = this.dataChannels.get(targetRendezvousId);
     if (existingDc && (existingDc.readyState === 'open' || existingDc.readyState === 'connecting')) return;
 

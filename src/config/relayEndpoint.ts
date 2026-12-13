@@ -5,7 +5,7 @@
 
 const DEFAULT_SHUSH_RELAY_ORIGIN =
   (import.meta.env.VITE_SHUSH_RELAY_URL as string | undefined)?.trim().replace(/\/+$/, '') ||
-  'https://ais-pre-w76jwydwkya4rn62xkm2zo-573045622817.asia-east1.run.app';
+  'https://ais-pre-6hx6uqspvqh4muka3v7hge-573045622817.asia-east1.run.app';
 
 export function isNativeCapacitorRuntime(): boolean {
   if (typeof window === 'undefined') return false;

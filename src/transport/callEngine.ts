@@ -12,36 +12,14 @@ import {
   type IncomingSignal,
 } from './transportClient';
 import { callTones } from './callTones';
+import { RelayMediaBridge, type RelayMediaFramePayload } from './relayMediaBridge';
 
 const DEFAULT_CALL_ICE_SERVERS: RTCIceServer[] = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun3.l.google.com:19302' },
-  { urls: 'stun:stun4.l.google.com:19302' },
-  { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.relay.metered.ca:80' },
-  {
-    urls: [
-      'turn:openrelay.metered.ca:80',
-      'turn:openrelay.metered.ca:80?transport=tcp',
-      'turn:openrelay.metered.ca:443',
-      'turn:openrelay.metered.ca:443?transport=tcp',
-      'turns:openrelay.metered.ca:443?transport=tcp',
-    ],
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: [
-      'turn:standard.relay.metered.ca:80',
-      'turn:standard.relay.metered.ca:80?transport=tcp',
-      'turn:standard.relay.metered.ca:443',
-      'turns:standard.relay.metered.ca:443?transport=tcp',
-    ],
-    username: 'e8dd65b92f6dde43c1071e80',
-    credential: 'uWdWNmkhvyqTEAcO',
-  },
 ];
 
 let cachedIceServers: { servers: RTCIceServer[]; fetchedAt: number } | null = null;
@@ -65,7 +43,7 @@ export async function getCallIceServers(forceRefresh = false): Promise<RTCIceSer
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
+    const timer = setTimeout(() => controller.abort(), 2000);
     const res = await fetch(apiUrl('/api/ice-servers'), { signal: controller.signal });
     clearTimeout(timer);
     if (res.ok) {
@@ -77,7 +55,7 @@ export async function getCallIceServers(forceRefresh = false): Promise<RTCIceSer
       }
     }
   } catch {
-    // Fall back to embedded STUN + OpenRelay multi-protocol TURN
+    // Fall back to fast embedded STUN servers
   }
 
   const fallback = envTurnEntry
@@ -89,7 +67,8 @@ export async function getCallIceServers(forceRefresh = false): Promise<RTCIceSer
 
 function preferOpusFecSdp(sdp?: string, lowBitrate = false): string | undefined {
   if (!sdp) return sdp;
-  const lines = sdp.split('\r\n');
+  const lineSep = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(lineSep);
   let opusPt: string | null = null;
   for (const line of lines) {
     const m = /^a=rtpmap:(\d+)\s+opus\/48000/i.exec(line);
@@ -126,7 +105,21 @@ function preferOpusFecSdp(sdp?: string, lowBitrate = false): string | undefined 
       );
     }
   }
-  return updated.join('\r\n');
+  return updated.join(lineSep);
+}
+
+async function setLocalDescriptionSafe(
+  pc: RTCPeerConnection,
+  desc: RTCSessionDescriptionInit,
+  lowData: boolean
+): Promise<void> {
+  const tuned = preferOpusFecSdp(desc.sdp, lowData);
+  try {
+    await pc.setLocalDescription({ type: desc.type, sdp: tuned });
+  } catch {
+    // Fallback cleanly to unmodified SDP on strict WebViews / Safari
+    await pc.setLocalDescription(desc);
+  }
 }
 
 async function configureMediaSenders(
@@ -194,21 +187,25 @@ export interface CallEngineContext {
 }
 
 const RING_TIMEOUT_MS = 45_000;
+const CONNECT_RELAY_FALLBACK_MS = 5_500;
+const CONNECT_HARD_TIMEOUT_MS = 18_000;
 const MAX_ICE_RESTART_ATTEMPTS = 6;
-const HEARTBEAT_INTERVAL_MS = 5_000;
-const PEER_DEAD_TIMEOUT_MS = 28_000;
+const HEARTBEAT_INTERVAL_MS = 4_500;
+const PEER_DEAD_TIMEOUT_MS = 26_000;
 
 /**
- * WhatsApp-grade, zero-drop WebRTC audio & video call engine.
+ * WhatsApp-grade, zero-drop WebRTC + Encrypted Relay Fallback Call Engine.
  *
- * Key guarantees:
- * 1. Two-phase invite/ringing/accept handshake so ICE/TURN candidates never expire while ringing.
- * 2. Every signal is scoped by unique `callId` so stale packets never corrupt a new call.
+ * Guarantees:
+ * 1. Two-phase invite -> ringing -> accept handshake so ICE candidates never expire while ringing.
+ * 2. Batched ICE candidate delivery (1-2 packets instead of 20+) so public MQTT brokers never
+ *    rate-limit or drop STUN/TURN candidates, plus automatic SDP offer/answer retries & ACKs.
  * 3. RFC 8829 Perfect Negotiation (deterministic polite/impolite role) eliminates glare on mid-call
  *    ICE restarts and voice -> video upgrades.
- * 4. Multi-attempt ICE restart + automatic recovery on Wi-Fi <-> 5G or relay reconnects.
- * 5. Smooth 4-tier adaptive video bitrate scaling (never kills camera on a single jitter spike).
- * 6. Native Android AudioManager routing + Screen Wake Lock during active calls.
+ * 4. Automatic E2E Encrypted Real-Time Relay Media Bridge fallback if direct WebRTC ICE is blocked
+ *    by strict 4G/5G CGNAT, symmetric NAT, or corporate firewalls — so calls NEVER stay stuck on
+ *    "Connecting..." forever.
+ * 5. Seamless promotion back to direct WebRTC HD if P2P ICE completes later, plus hard timeout guard.
  */
 export class ShushCallEngine {
   private ctx: CallEngineContext | null = null;
@@ -218,17 +215,29 @@ export class ShushCallEngine {
   private remoteStream: MediaStream | null = null;
   private remoteMediaStreamBacking: MediaStream | null = null;
 
-  // Perfect Negotiation state
+  // Encrypted real-time relay fallback bridge (when strict CGNAT/firewall blocks WebRTC UDP)
+  private relayBridge: RelayMediaBridge | null = null;
+  private relayModeActive = false;
+  private webrtcConnected = false;
+
+  // Perfect Negotiation & Batched ICE state
   private makingOffer = false;
   private ignoreOffer = false;
   private isSettingRemoteAnswerPending = false;
+  private answerAcked = false;
   private pendingIceCandidates: RTCIceCandidateInit[] = [];
+  private outgoingIceBuffer: RTCIceCandidateInit[] = [];
+  private outgoingIceFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private legacyPendingOffer: { fromRendezvousId: string; sdp: RTCSessionDescriptionInit } | null = null;
 
   // Timers & watchdogs
   private inviteRetryTimer: ReturnType<typeof setInterval> | null = null;
   private acceptRetryTimer: ReturnType<typeof setInterval> | null = null;
+  private offerRetryTimer: ReturnType<typeof setInterval> | null = null;
+  private answerRetryTimer: ReturnType<typeof setInterval> | null = null;
   private ringTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectHardTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private iceRestartRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
@@ -256,6 +265,10 @@ export class ShushCallEngine {
 
   public hasActiveCall(): boolean {
     return Boolean(this.session && this.session.state !== 'ended');
+  }
+
+  public isRelayFallbackActive(): boolean {
+    return this.relayModeActive;
   }
 
   private emitSnapshot() {
@@ -311,7 +324,27 @@ export class ShushCallEngine {
     }
   }
 
+  private clearConnectingTimers() {
+    if (this.offerRetryTimer) {
+      clearInterval(this.offerRetryTimer);
+      this.offerRetryTimer = null;
+    }
+    if (this.answerRetryTimer) {
+      clearInterval(this.answerRetryTimer);
+      this.answerRetryTimer = null;
+    }
+    if (this.connectFallbackTimer) {
+      clearTimeout(this.connectFallbackTimer);
+      this.connectFallbackTimer = null;
+    }
+    if (this.connectHardTimeoutTimer) {
+      clearTimeout(this.connectHardTimeoutTimer);
+      this.connectHardTimeoutTimer = null;
+    }
+  }
+
   private clearAllTimers() {
+    this.clearConnectingTimers();
     if (this.inviteRetryTimer) {
       clearInterval(this.inviteRetryTimer);
       this.inviteRetryTimer = null;
@@ -323,6 +356,10 @@ export class ShushCallEngine {
     if (this.ringTimeoutTimer) {
       clearTimeout(this.ringTimeoutTimer);
       this.ringTimeoutTimer = null;
+    }
+    if (this.outgoingIceFlushTimer) {
+      clearTimeout(this.outgoingIceFlushTimer);
+      this.outgoingIceFlushTimer = null;
     }
     if (this.disconnectGraceTimer) {
       clearTimeout(this.disconnectGraceTimer);
@@ -346,11 +383,21 @@ export class ShushCallEngine {
     }
   }
 
+  private stopRelayBridge() {
+    if (this.relayBridge) {
+      this.relayBridge.stop();
+      this.relayBridge = null;
+    }
+    this.relayModeActive = false;
+  }
+
   private teardownPeerAndMedia() {
     this.clearAllTimers();
+    this.stopRelayBridge();
     callTones.stopLoop();
     this.releaseWakeLock();
     this.syncAndroidAudioMode(false, false);
+    transportClient.setCallActive(false);
 
     if (this.pc) {
       try {
@@ -389,10 +436,13 @@ export class ShushCallEngine {
       this.remoteMediaStreamBacking = null;
     }
     this.remoteStream = null;
+    this.webrtcConnected = false;
     this.makingOffer = false;
     this.ignoreOffer = false;
     this.isSettingRemoteAnswerPending = false;
+    this.answerAcked = false;
     this.pendingIceCandidates = [];
+    this.outgoingIceBuffer = [];
     this.legacyPendingOffer = null;
     this.lastPacketStats = null;
     this.consecutivePoorIntervals = 0;
@@ -432,7 +482,6 @@ export class ShushCallEngine {
         });
         return { stream, audioOnlyFallback: false };
       } catch {
-        // Retry with simpler video constraint before falling back to audio-only
         try {
           const stream = await navigator.mediaDevices.getUserMedia({
             audio: audioConstraints,
@@ -440,7 +489,6 @@ export class ShushCallEngine {
           });
           return { stream, audioOnlyFallback: false };
         } catch {
-          // Camera unavailable or denied -> gracefully fall back to audio-only!
           const audioStream = await navigator.mediaDevices.getUserMedia({
             audio: audioConstraints,
             video: false,
@@ -536,6 +584,140 @@ export class ShushCallEngine {
     }, 1500);
   }
 
+  private markCallConnected(callId: string, peerId: string, viaRelay: boolean) {
+    if (!this.session || this.session.callId !== callId || this.session.state === 'ended') return;
+
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
+    if (this.iceRestartRetryTimer) {
+      clearTimeout(this.iceRestartRetryTimer);
+      this.iceRestartRetryTimer = null;
+    }
+    if (this.ringTimeoutTimer) {
+      clearTimeout(this.ringTimeoutTimer);
+      this.ringTimeoutTimer = null;
+    }
+    this.clearConnectingTimers();
+    callTones.stopLoop();
+
+    if (!viaRelay) {
+      // Direct WebRTC connected -> stop relay fallback so zero duplicate audio ever plays
+      this.webrtcConnected = true;
+      if (this.relayModeActive) {
+        this.stopRelayBridge();
+        if (this.remoteMediaStreamBacking) {
+          const live = this.remoteMediaStreamBacking
+            .getTracks()
+            .filter((t) => t.readyState !== 'ended');
+          this.remoteStream = new MediaStream(live);
+        }
+      }
+    }
+
+    if (!this.hasPlayedConnectedChime) {
+      this.hasPlayedConnectedChime = true;
+      callTones.playConnectedChime();
+      hapticTick(18);
+    }
+
+    const connectedAt = this.session.connectedAt || Date.now();
+    this.updateSession({
+      state: 'connected',
+      connectedAt,
+      startedAt: connectedAt,
+      reconnectAttempt: 0,
+      networkQuality: viaRelay ? 'good' : this.session.networkQuality || 'good',
+    });
+    this.sendMediaState();
+    this.startQualityAndHeartbeatLoops(callId, peerId);
+  }
+
+  private async engageRelayFallback(
+    callId: string,
+    peerId: string,
+    notifyPeer: boolean
+  ): Promise<void> {
+    if (!this.session || this.session.callId !== callId || this.session.state === 'ended') return;
+    if (this.webrtcConnected) return;
+
+    const myId = this.ctx?.getMyIdentity()?.rendezvousId || '';
+    if (!myId) return;
+
+    if (!this.relayBridge) {
+      this.relayModeActive = true;
+      this.relayBridge = new RelayMediaBridge({
+        callId,
+        myId,
+        peerId,
+        getLocalStream: () => this.localStream,
+        isMuted: () => Boolean(this.session?.isMuted),
+        isVideoEnabled: () =>
+          Boolean(this.session?.isVideoEnabled && !this.session?.voiceFirstFallback),
+        isSpeakerOn: () => Boolean(this.session?.isSpeakerOn),
+        onSendFrame: (frame) => {
+          transportClient.sendCallMediaFrame(
+            peerId,
+            frame as unknown as Record<string, unknown>
+          );
+        },
+        onRemoteVideoStream: (stream) => {
+          if (!this.webrtcConnected && this.session?.callId === callId) {
+            this.remoteStream = stream;
+            this.updateSession({ isRemoteVideoEnabled: true });
+          }
+        },
+        onRemoteMediaActivity: () => {
+          this.lastInboundBytesAt = Date.now();
+          this.lastPeerHeartbeatAt = Date.now();
+          if (
+            this.session &&
+            this.session.callId === callId &&
+            (this.session.state === 'connecting' || this.session.state === 'reconnecting')
+          ) {
+            this.markCallConnected(callId, peerId, true);
+          }
+        },
+      });
+      await this.relayBridge.start();
+    }
+
+    if (notifyPeer) {
+      transportClient.sendCallSignal(
+        peerId,
+        { callEvent: 'relay-fallback', callId },
+        undefined,
+        { critical: true }
+      );
+    }
+  }
+
+  /**
+   * Handles incoming encrypted real-time media frames when Relay Fallback Mode is active.
+   */
+  public handleIncomingMediaFrame(
+    fromRendezvousId: string,
+    rawFrame: Record<string, unknown>
+  ): void {
+    const current = this.session;
+    if (!current || current.state === 'ended' || current.peerRendezvousId !== fromRendezvousId) {
+      return;
+    }
+    const callId = typeof rawFrame.callId === 'string' ? rawFrame.callId : '';
+    if (callId !== current.callId) return;
+    if (this.webrtcConnected) return;
+
+    const frame = rawFrame as unknown as RelayMediaFramePayload;
+    if (!this.relayBridge) {
+      void this.engageRelayFallback(current.callId, fromRendezvousId, false).then(() => {
+        void this.relayBridge?.handleIncomingFrame(frame);
+      });
+      return;
+    }
+    void this.relayBridge.handleIncomingFrame(frame);
+  }
+
   /**
    * Starts an outgoing voice or video call with two-phase WhatsApp handshake.
    */
@@ -551,6 +733,7 @@ export class ShushCallEngine {
     }
 
     this.teardownPeerAndMedia();
+    transportClient.setCallActive(true);
     hapticTick(14);
     const callId = `call-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
     const defaultSpeaker = mode === 'video';
@@ -578,10 +761,8 @@ export class ShushCallEngine {
     this.syncAndroidAudioMode(true, defaultSpeaker);
     this.emitSnapshot();
 
-    // Acquire local mic/camera right away so media flows the millisecond callee taps Accept
     try {
       const { stream, audioOnlyFallback } = await this.acquireLocalMedia(mode === 'video', 'user');
-      // Guard against user hanging up while permission dialog was open
       if (!this.session || this.session.callId !== callId || this.session.state === 'ended') {
         stream.getTracks().forEach((t) => t.stop());
         return;
@@ -599,7 +780,6 @@ export class ShushCallEngine {
       return;
     }
 
-    // Ensure signaling transport is hot
     if (!transportClient.connected) {
       transportClient.reconnectNow();
     }
@@ -638,7 +818,6 @@ export class ShushCallEngine {
     sendInvite();
     this.inviteRetryTimer = setInterval(sendInvite, 2000);
 
-    // 45-second WhatsApp-style ring timeout
     this.ringTimeoutTimer = setTimeout(() => {
       if (
         this.session &&
@@ -660,6 +839,7 @@ export class ShushCallEngine {
     const peerId = current.peerRendezvousId;
     const wantVideo = current.mode === 'video' && opts?.withVideo !== false;
 
+    transportClient.setCallActive(true);
     callTones.stopLoop();
     clearShushNotifications(`incoming-call-${current.contactId}`);
     if (this.ringTimeoutTimer) {
@@ -694,10 +874,8 @@ export class ShushCallEngine {
       return;
     }
 
-    // Create fresh RTCPeerConnection right away so it's ready for the caller's SDP offer
     await this.setupPeerConnection(callId, peerId, false);
 
-    // Legacy backwards-compatibility: if caller used old direct-offer flow, answer it immediately
     if (this.legacyPendingOffer && this.legacyPendingOffer.fromRendezvousId === peerId) {
       const legacy = this.legacyPendingOffer;
       this.legacyPendingOffer = null;
@@ -734,18 +912,6 @@ export class ShushCallEngine {
 
     sendAccept();
     this.acceptRetryTimer = setInterval(sendAccept, 1600);
-
-    // If offer never arrives after 16s, fail gracefully instead of hanging on "Connecting..."
-    this.ringTimeoutTimer = setTimeout(() => {
-      if (
-        this.session &&
-        this.session.callId === callId &&
-        this.session.state === 'connecting' &&
-        !this.pc?.remoteDescription
-      ) {
-        this.finalizeCall('failed', { sendHangup: true });
-      }
-    }, 16_000);
   }
 
   public declineIncomingCall() {
@@ -783,6 +949,8 @@ export class ShushCallEngine {
     const nextSpeaker = !this.session.isSpeakerOn;
     this.updateSession({ isSpeakerOn: nextSpeaker });
     this.syncAndroidAudioMode(true, nextSpeaker);
+    this.relayBridge?.syncSpeakerVolume();
+    this.relayBridge?.resumeAudioPlayback();
   }
 
   public togglePiP() {
@@ -794,7 +962,6 @@ export class ShushCallEngine {
     if (!this.session || this.session.state === 'ended') return;
     const existingVideoTracks = this.localStream?.getVideoTracks() || [];
 
-    // Case 1: Already have a camera track — toggle enabled cleanly without renegotiation glitches!
     if (existingVideoTracks.length > 0) {
       const nextEnabled = !this.session.isVideoEnabled;
       existingVideoTracks.forEach((t) => {
@@ -809,7 +976,6 @@ export class ShushCallEngine {
       return;
     }
 
-    // Case 2: Upgrade voice call to video mid-call seamlessly!
     const callId = this.session.callId;
     const peerId = this.session.peerRendezvousId;
     const facing = this.session.facingMode || 'user';
@@ -834,7 +1000,7 @@ export class ShushCallEngine {
       const merged = new MediaStream([...audioTracks, vTrack]);
       this.localStream = merged;
 
-      if (this.pc) {
+      if (this.pc && !this.relayModeActive) {
         const videoSender = this.pc.getSenders().find((s) => s.track?.kind === 'video');
         if (videoSender) {
           await videoSender.replaceTrack(vTrack);
@@ -842,9 +1008,9 @@ export class ShushCallEngine {
           this.pc.addTrack(vTrack, merged);
         }
         await configureMediaSenders(this.pc, lowData, this.currentVideoBitrateCap);
-        // Trigger Perfect Negotiation offer immediately
         await this.negotiateNow(callId, peerId, false);
       }
+      this.relayBridge?.refreshLocalMedia();
 
       this.updateSession({
         mode: 'video',
@@ -882,7 +1048,6 @@ export class ShushCallEngine {
     const lowData = this.ctx?.isLowDataMode() || false;
 
     const oldVideoTracks = this.localStream?.getVideoTracks() || [];
-    // On many Android devices, stopping the old camera track FIRST prevents NotReadableError
     oldVideoTracks.forEach((t) => {
       try {
         t.stop();
@@ -923,9 +1088,9 @@ export class ShushCallEngine {
       } else if (this.pc) {
         this.pc.addTrack(newTrack, this.localStream);
       }
+      this.relayBridge?.refreshLocalMedia();
       this.updateSession({ facingMode: nextMode });
     } catch {
-      // Restore previous camera if flip failed (e.g. single-camera laptop)
       try {
         const fallback = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: { ideal: prevMode } },
@@ -945,6 +1110,7 @@ export class ShushCallEngine {
             videoTransceiver?.sender ||
             this.pc?.getSenders().find((s) => s.track?.kind === 'video');
           if (sender) await sender.replaceTrack(t);
+          this.relayBridge?.refreshLocalMedia();
           this.emitSnapshot();
         }
       } catch {
@@ -965,15 +1131,10 @@ export class ShushCallEngine {
     });
   }
 
-  /**
-   * Called whenever device network or WebSocket/MQTT relay recovers so in-flight calls
-   * seamlessly survive Wi-Fi <-> 5G handoffs without dropping.
-   */
   public onNetworkOrTransportRecovered() {
     const current = this.session;
     if (!current || current.state === 'ended') return;
 
-    // If still ringing/calling, immediately push another invite
     if (current.direction === 'outgoing' && (current.state === 'calling' || current.state === 'ringing')) {
       const myIdentity = this.ctx?.getMyIdentity();
       if (myIdentity) {
@@ -996,6 +1157,16 @@ export class ShushCallEngine {
       return;
     }
 
+    if (this.relayModeActive) {
+      transportClient.sendCallSignal(
+        current.peerRendezvousId,
+        { callEvent: 'ping', callId: current.callId },
+        undefined,
+        { critical: true }
+      );
+      return;
+    }
+
     if (
       this.pc &&
       (current.state === 'reconnecting' ||
@@ -1007,9 +1178,6 @@ export class ShushCallEngine {
     }
   }
 
-  /**
-   * Main signaling router for all incoming call events, SDP offers/answers, and ICE candidates.
-   */
   public async handleIncomingSignal(sig: IncomingSignal): Promise<void> {
     if (!this.ctx) return;
     const from = sig.fromRendezvousId;
@@ -1024,7 +1192,6 @@ export class ShushCallEngine {
       const mode: 'voice' | 'video' =
         payload.mode === 'video' || sig.callMeta?.mode === 'video' ? 'video' : 'voice';
 
-      // Duplicate invite retry for the same active call
       if (this.session && this.session.callId === incomingCallId && this.session.state !== 'ended') {
         if (this.session.state === 'ringing') {
           transportClient.sendCallSignal(
@@ -1044,9 +1211,7 @@ export class ShushCallEngine {
         return;
       }
 
-      // Already on another call?
       if (this.session && this.session.state !== 'ended') {
-        // Simultaneous call glare with the EXACT same peer -> deterministically merge into one call!
         if (
           this.session.peerRendezvousId === from &&
           this.session.direction === 'outgoing' &&
@@ -1054,7 +1219,6 @@ export class ShushCallEngine {
         ) {
           const myId = this.ctx.getMyIdentity()?.rendezvousId || '';
           if (myId < from) {
-            // Polite peer yields outgoing invite and auto-accepts peer's invite!
             if (this.inviteRetryTimer) {
               clearInterval(this.inviteRetryTimer);
               this.inviteRetryTimer = null;
@@ -1073,11 +1237,9 @@ export class ShushCallEngine {
             this.emitSnapshot();
             await this.acceptIncomingCall({ withVideo: this.session.mode === 'video' });
           }
-          // Impolite peer keeps its outgoing invite; polite peer will accept it!
           return;
         }
 
-        // Busy on another call
         transportClient.sendCallSignal(
           from,
           { callEvent: 'busy', callId: incomingCallId },
@@ -1091,6 +1253,7 @@ export class ShushCallEngine {
       if (!contact) return;
 
       this.teardownPeerAndMedia();
+      transportClient.setCallActive(true);
       this.session = {
         callId: incomingCallId || `call-${Date.now().toString(36)}`,
         contactId: contact.id,
@@ -1112,7 +1275,6 @@ export class ShushCallEngine {
       };
       this.emitSnapshot();
 
-      // Immediately acknowledge ringing so caller transitions "Calling..." -> "Ringing..."!
       transportClient.sendCallSignal(
         from,
         { callEvent: 'ringing', callId: this.session.callId },
@@ -1130,7 +1292,6 @@ export class ShushCallEngine {
         );
       }
 
-      // Auto-timeout incoming ring after 48s if caller vanished without hangup
       const activeCid = this.session.callId;
       this.ringTimeoutTimer = setTimeout(() => {
         if (this.session?.callId === activeCid && this.session.state === 'ringing') {
@@ -1140,7 +1301,6 @@ export class ShushCallEngine {
       return;
     }
 
-    // All other call events must match our active callId (if provided) and peer
     const current = this.session;
     if (callEvent) {
       if (!current || current.peerRendezvousId !== from) return;
@@ -1171,14 +1331,48 @@ export class ShushCallEngine {
               typeof payload.videoEnabled === 'boolean' ? payload.videoEnabled : current.mode === 'video',
           });
           await this.setupPeerConnection(current.callId, from, true);
-        } else if (current.direction === 'outgoing' && current.state === 'connecting' && this.pc?.localDescription) {
-          // Callee retried accept (missed our first offer) -> resend our current offer!
+        } else if (current.direction === 'outgoing' && current.state === 'connecting') {
+          if (this.pc?.localDescription) {
+            transportClient.sendCallSignal(
+              from,
+              { callId: current.callId, sdp: this.pc.localDescription.toJSON() },
+              undefined,
+              { critical: true }
+            );
+          } else if (this.pc && !this.makingOffer) {
+            await this.negotiateNow(current.callId, from, false);
+          }
+        }
+        return;
+      }
+
+      if (callEvent === 'answer-ack') {
+        this.answerAcked = true;
+        if (this.answerRetryTimer) {
+          clearInterval(this.answerRetryTimer);
+          this.answerRetryTimer = null;
+        }
+        return;
+      }
+
+      if (callEvent === 'relay-fallback') {
+        if (!this.webrtcConnected && current.state !== 'ended') {
+          await this.engageRelayFallback(current.callId, from, false);
           transportClient.sendCallSignal(
             from,
-            { callId: current.callId, sdp: this.pc.localDescription.toJSON() },
+            { callEvent: 'relay-fallback-ack', callId: current.callId },
             undefined,
             { critical: true }
           );
+          this.markCallConnected(current.callId, from, true);
+        }
+        return;
+      }
+
+      if (callEvent === 'relay-fallback-ack') {
+        if (!this.webrtcConnected && current.state !== 'ended') {
+          await this.engageRelayFallback(current.callId, from, false);
+          this.markCallConnected(current.callId, from, true);
         }
         return;
       }
@@ -1221,7 +1415,7 @@ export class ShushCallEngine {
       }
 
       if (callEvent === 'ice-restart-request') {
-        if (this.pc && current.state !== 'ended') {
+        if (this.pc && current.state !== 'ended' && !this.relayModeActive) {
           void this.triggerIceRestart(current.callId, from, false);
         }
         return;
@@ -1243,12 +1437,12 @@ export class ShushCallEngine {
     if (payload.sdp) {
       const desc = payload.sdp as RTCSessionDescriptionInit;
 
-      // Legacy direct-offer fallback (for older clients that don't send callEvent: 'invite' first)
       if (desc.type === 'offer' && (!current || current.state === 'ended')) {
         const contact = this.ctx.resolveContactByRendezvousId(from, sig.callMeta);
         if (!contact) return;
         const mode: 'voice' | 'video' = sig.callMeta?.mode === 'video' ? 'video' : 'voice';
         this.teardownPeerAndMedia();
+        transportClient.setCallActive(true);
         this.legacyPendingOffer = { fromRendezvousId: from, sdp: desc };
         this.session = {
           callId: incomingCallId || `call-${Date.now().toString(36)}`,
@@ -1281,31 +1475,120 @@ export class ShushCallEngine {
         clearInterval(this.acceptRetryTimer);
         this.acceptRetryTimer = null;
       }
-      if (this.ringTimeoutTimer && desc.type === 'offer') {
-        clearTimeout(this.ringTimeoutTimer);
-        this.ringTimeoutTimer = null;
+      if (desc.type === 'answer') {
+        if (this.offerRetryTimer) {
+          clearInterval(this.offerRetryTimer);
+          this.offerRetryTimer = null;
+        }
+        // Acknowledge receipt of answer so callee stops resending
+        transportClient.sendCallSignal(
+          from,
+          { callEvent: 'answer-ack', callId: current.callId },
+          undefined,
+          { critical: true }
+        );
       }
 
       await this.handleRemoteDescription(current.callId, from, desc);
       return;
     }
 
-    // 3. Trickled ICE Candidate
-    if (payload.candidate) {
+    // 3. Batched or Single Trickled ICE Candidates
+    const incomingList: RTCIceCandidateInit[] = [];
+    if (Array.isArray(payload.candidates)) {
+      for (const item of payload.candidates) {
+        if (item && typeof item === 'object') {
+          incomingList.push(item as RTCIceCandidateInit);
+        }
+      }
+    } else if (payload.candidate && typeof payload.candidate === 'object') {
+      incomingList.push(payload.candidate as RTCIceCandidateInit);
+    }
+
+    if (incomingList.length > 0) {
       if (!current || current.peerRendezvousId !== from || current.state === 'ended') return;
       if (incomingCallId && incomingCallId !== current.callId) return;
-      const cand = payload.candidate as RTCIceCandidateInit;
 
-      if (this.pc && this.pc.remoteDescription && !this.ignoreOffer) {
-        try {
-          await this.pc.addIceCandidate(new RTCIceCandidate(cand));
-        } catch {
-          // Ignore stale/out-of-generation candidate
+      for (const cand of incomingList) {
+        if (this.pc && this.pc.remoteDescription && !this.ignoreOffer) {
+          try {
+            await this.pc.addIceCandidate(new RTCIceCandidate(cand));
+          } catch {
+            // Ignore stale candidate
+          }
+        } else if (this.pendingIceCandidates.length < 160) {
+          this.pendingIceCandidates.push(cand);
         }
-      } else if (this.pendingIceCandidates.length < 120) {
-        this.pendingIceCandidates.push(cand);
       }
     }
+  }
+
+  private flushOutgoingIceCandidates(callId: string, peerId: string) {
+    if (this.outgoingIceFlushTimer) {
+      clearTimeout(this.outgoingIceFlushTimer);
+      this.outgoingIceFlushTimer = null;
+    }
+    if (this.outgoingIceBuffer.length === 0) return;
+    if (!this.session || this.session.callId !== callId || this.session.state === 'ended') {
+      this.outgoingIceBuffer = [];
+      return;
+    }
+    const batch = this.outgoingIceBuffer.splice(0, this.outgoingIceBuffer.length);
+    transportClient.sendCallSignal(peerId, {
+      callId,
+      candidates: batch,
+    });
+  }
+
+  private queueOutgoingIceCandidate(
+    callId: string,
+    peerId: string,
+    candidate: RTCIceCandidateInit | null
+  ) {
+    if (candidate) {
+      this.outgoingIceBuffer.push(candidate);
+      if (this.outgoingIceBuffer.length >= 12) {
+        this.flushOutgoingIceCandidates(callId, peerId);
+        return;
+      }
+      if (!this.outgoingIceFlushTimer) {
+        this.outgoingIceFlushTimer = setTimeout(() => {
+          this.flushOutgoingIceCandidates(callId, peerId);
+        }, 140);
+      }
+    } else {
+      // Null candidate means ICE gathering finished -> flush immediately
+      this.flushOutgoingIceCandidates(callId, peerId);
+    }
+  }
+
+  private armConnectingWatchdogs(callId: string, peerId: string) {
+    if (this.connectFallbackTimer) clearTimeout(this.connectFallbackTimer);
+    if (this.connectHardTimeoutTimer) clearTimeout(this.connectHardTimeoutTimer);
+
+    // After 5.5s, if direct WebRTC ICE still hasn't connected (e.g., strict 4G/5G CGNAT or firewall),
+    // automatically engage E2E Encrypted Real-Time Relay Fallback so the call connects cleanly!
+    this.connectFallbackTimer = setTimeout(() => {
+      this.connectFallbackTimer = null;
+      if (
+        !this.session ||
+        this.session.callId !== callId ||
+        this.session.state !== 'connecting' ||
+        this.webrtcConnected
+      ) {
+        return;
+      }
+      void this.engageRelayFallback(callId, peerId, true);
+    }, CONNECT_RELAY_FALLBACK_MS);
+
+    // Absolute hard cap (18s): a call can NEVER hang on "Connecting..." forever
+    this.connectHardTimeoutTimer = setTimeout(() => {
+      this.connectHardTimeoutTimer = null;
+      if (this.session && this.session.callId === callId && this.session.state === 'connecting') {
+        this.ctx?.onNotify('Could not connect call.');
+        this.finalizeCall('failed', { sendHangup: true });
+      }
+    }, CONNECT_HARD_TIMEOUT_MS);
   }
 
   private async setupPeerConnection(
@@ -1328,7 +1611,7 @@ export class ShushCallEngine {
 
     const pc = new RTCPeerConnection({
       iceServers,
-      iceCandidatePoolSize: 6,
+      iceCandidatePoolSize: 4,
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
     });
@@ -1336,8 +1619,9 @@ export class ShushCallEngine {
     this.remoteMediaStreamBacking = new MediaStream();
     this.lastPeerHeartbeatAt = Date.now();
     this.lastInboundBytesAt = Date.now();
+    this.answerAcked = false;
+    this.outgoingIceBuffer = [];
 
-    // Attach all local tracks
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {
         pc.addTrack(track, this.localStream);
@@ -1348,7 +1632,6 @@ export class ShushCallEngine {
     this.currentVideoBitrateCap = lowData ? 420_000 : 1_150_000;
     void configureMediaSenders(pc, lowData, this.currentVideoBitrateCap);
 
-    // Receive remote audio/video tracks reliably without clobbering stream playback
     pc.ontrack = (ev) => {
       if (this.pc !== pc) return;
       const backing = this.remoteMediaStreamBacking || new MediaStream();
@@ -1376,12 +1659,11 @@ export class ShushCallEngine {
 
     pc.onicecandidate = (ev) => {
       if (this.pc !== pc) return;
-      if (ev.candidate) {
-        transportClient.sendCallSignal(peerId, {
-          callId,
-          candidate: ev.candidate.toJSON(),
-        });
-      }
+      this.queueOutgoingIceCandidate(
+        callId,
+        peerId,
+        ev.candidate ? ev.candidate.toJSON() : null
+      );
     };
 
     const handleConnectionState = () => {
@@ -1390,44 +1672,22 @@ export class ShushCallEngine {
       const conn = pc.connectionState;
 
       if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
-        if (this.disconnectGraceTimer) {
-          clearTimeout(this.disconnectGraceTimer);
-          this.disconnectGraceTimer = null;
-        }
-        if (this.iceRestartRetryTimer) {
-          clearTimeout(this.iceRestartRetryTimer);
-          this.iceRestartRetryTimer = null;
-        }
-        if (this.ringTimeoutTimer) {
-          clearTimeout(this.ringTimeoutTimer);
-          this.ringTimeoutTimer = null;
-        }
-        callTones.stopLoop();
-        if (!this.hasPlayedConnectedChime) {
-          this.hasPlayedConnectedChime = true;
-          callTones.playConnectedChime();
-          hapticTick(18);
-        }
-        const connectedAt = this.session.connectedAt || Date.now();
-        this.updateSession({
-          state: 'connected',
-          connectedAt,
-          startedAt: connectedAt,
-          reconnectAttempt: 0,
-        });
-        // Share current mute/video state as soon as link connects
-        this.sendMediaState();
-        this.startQualityAndHeartbeatLoops(callId, peerId);
+        this.markCallConnected(callId, peerId, false);
+        return;
+      }
+
+      if (this.relayModeActive) {
+        // Relay bridge is actively keeping audio/video flowing; ignore WebRTC ICE failures
         return;
       }
 
       if (ice === 'disconnected' || conn === 'disconnected') {
         if (this.session.state === 'connected' || this.session.state === 'reconnecting') {
           if (!this.disconnectGraceTimer) {
-            // Brief 1.6s grace period for momentary cellular jitter before showing "Reconnecting..."
             this.disconnectGraceTimer = setTimeout(() => {
               this.disconnectGraceTimer = null;
               if (this.pc !== pc || !this.session || this.session.callId !== callId) return;
+              if (this.relayModeActive) return;
               if (
                 pc.iceConnectionState === 'disconnected' ||
                 pc.iceConnectionState === 'failed' ||
@@ -1447,6 +1707,11 @@ export class ShushCallEngine {
           clearTimeout(this.disconnectGraceTimer);
           this.disconnectGraceTimer = null;
         }
+        if (this.session.state === 'connecting') {
+          // Direct ICE failed while connecting -> engage encrypted relay bridge immediately!
+          void this.engageRelayFallback(callId, peerId, true);
+          return;
+        }
         this.enterReconnectingState(callId, peerId);
       }
     };
@@ -1454,7 +1719,8 @@ export class ShushCallEngine {
     pc.oniceconnectionstatechange = handleConnectionState;
     pc.onconnectionstatechange = handleConnectionState;
 
-    // Initial offer from caller once callee accepted
+    this.armConnectingWatchdogs(callId, peerId);
+
     if (initiateOffer) {
       await this.negotiateNow(callId, peerId, false);
     }
@@ -1472,9 +1738,24 @@ export class ShushCallEngine {
       const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
       if (this.pc !== pc || pc.signalingState !== 'stable') return;
       const lowData = this.ctx?.isLowDataMode() || false;
-      const tunedSdp = preferOpusFecSdp(offer.sdp, lowData);
-      await pc.setLocalDescription({ type: offer.type, sdp: tunedSdp });
-      if (pc.localDescription) {
+      await setLocalDescriptionSafe(pc, offer, lowData);
+      if (this.pc !== pc || !pc.localDescription) return;
+
+      const sendOfferPacket = () => {
+        if (
+          this.pc !== pc ||
+          !this.session ||
+          this.session.callId !== callId ||
+          this.session.state === 'ended' ||
+          pc.signalingState !== 'have-local-offer' ||
+          !pc.localDescription
+        ) {
+          if (this.offerRetryTimer) {
+            clearInterval(this.offerRetryTimer);
+            this.offerRetryTimer = null;
+          }
+          return;
+        }
         transportClient.sendCallSignal(
           peerId,
           {
@@ -1485,9 +1766,24 @@ export class ShushCallEngine {
           undefined,
           { critical: true }
         );
-      }
+      };
+
+      sendOfferPacket();
+      if (this.offerRetryTimer) clearInterval(this.offerRetryTimer);
+      let offerRetries = 0;
+      this.offerRetryTimer = setInterval(() => {
+        offerRetries++;
+        if (offerRetries > 5) {
+          if (this.offerRetryTimer) {
+            clearInterval(this.offerRetryTimer);
+            this.offerRetryTimer = null;
+          }
+          return;
+        }
+        sendOfferPacket();
+      }, 2200);
     } catch {
-      // Next retry or recovery handles transient SDP errors
+      // Relay fallback or retry handles transient SDP errors cleanly
     } finally {
       this.makingOffer = false;
     }
@@ -1503,6 +1799,27 @@ export class ShushCallEngine {
     }
     const pc = this.pc;
     if (!pc || !this.session || this.session.callId !== callId) return;
+
+    // Duplicate offer resend after we already answered -> resend our current answer immediately!
+    if (
+      desc.type === 'offer' &&
+      pc.signalingState === 'stable' &&
+      pc.localDescription?.type === 'answer' &&
+      pc.remoteDescription?.sdp === desc.sdp
+    ) {
+      transportClient.sendCallSignal(
+        peerId,
+        { callId, sdp: pc.localDescription.toJSON() },
+        undefined,
+        { critical: true }
+      );
+      return;
+    }
+
+    // Duplicate answer resend after we already applied it -> ignore cleanly
+    if (desc.type === 'answer' && pc.signalingState === 'stable') {
+      return;
+    }
 
     const polite = this.isPolitePeer();
     const readyForOffer =
@@ -1527,7 +1844,6 @@ export class ShushCallEngine {
       }
       this.isSettingRemoteAnswerPending = false;
 
-      // Flush buffered ICE candidates now that remoteDescription is set
       const queued = this.pendingIceCandidates.splice(0, this.pendingIceCandidates.length);
       for (const cand of queued) {
         try {
@@ -1540,9 +1856,12 @@ export class ShushCallEngine {
       if (desc.type === 'offer') {
         const answer = await pc.createAnswer();
         const lowData = this.ctx?.isLowDataMode() || false;
-        const tunedSdp = preferOpusFecSdp(answer.sdp, lowData);
-        await pc.setLocalDescription({ type: answer.type, sdp: tunedSdp });
-        if (pc.localDescription) {
+        await setLocalDescriptionSafe(pc, answer, lowData);
+        if (this.pc !== pc || !pc.localDescription) return;
+
+        this.answerAcked = false;
+        const transmitAnswer = () => {
+          if (this.pc !== pc || !pc.localDescription) return;
           transportClient.sendCallSignal(
             peerId,
             {
@@ -1552,18 +1871,36 @@ export class ShushCallEngine {
             undefined,
             { critical: true }
           );
-        }
+        };
+
+        // Always send initial answer immediately
+        transmitAnswer();
+
+        if (this.answerRetryTimer) clearInterval(this.answerRetryTimer);
+        let ansRetries = 0;
+        this.answerRetryTimer = setInterval(() => {
+          ansRetries++;
+          if (
+            ansRetries > 5 ||
+            this.pc !== pc ||
+            !this.session ||
+            this.session.callId !== callId ||
+            this.session.state === 'ended' ||
+            this.answerAcked
+          ) {
+            if (this.answerRetryTimer) {
+              clearInterval(this.answerRetryTimer);
+              this.answerRetryTimer = null;
+            }
+            return;
+          }
+          transmitAnswer();
+        }, 2200);
       }
 
       const ice = pc.iceConnectionState;
       if (ice === 'connected' || ice === 'completed') {
-        const connectedAt = this.session.connectedAt || Date.now();
-        this.updateSession({
-          state: 'connected',
-          connectedAt,
-          startedAt: connectedAt,
-          reconnectAttempt: 0,
-        });
+        this.markCallConnected(callId, peerId, false);
       }
     } catch {
       this.isSettingRemoteAnswerPending = false;
@@ -1572,7 +1909,14 @@ export class ShushCallEngine {
 
   private enterReconnectingState(callId: string, peerId: string) {
     if (!this.session || this.session.callId !== callId || this.session.state === 'ended') return;
+    if (this.relayModeActive) return;
+
     const attempt = (this.session.reconnectAttempt || 0) + 1;
+
+    // After 2 failed ICE restart attempts on a strict firewall/CGNAT switch, engage encrypted relay fallback!
+    if (attempt >= 3 && !this.relayModeActive) {
+      void this.engageRelayFallback(callId, peerId, true);
+    }
 
     if (attempt > MAX_ICE_RESTART_ATTEMPTS) {
       this.ctx?.onNotify('Call disconnected due to poor network.');
@@ -1591,7 +1935,6 @@ export class ShushCallEngine {
 
     void this.triggerIceRestart(callId, peerId, true);
 
-    // Schedule next retry with backoff if connection hasn't recovered
     if (this.iceRestartRetryTimer) clearTimeout(this.iceRestartRetryTimer);
     const delayMs = Math.min(7000, 2200 + attempt * 1000);
     this.iceRestartRetryTimer = setTimeout(() => {
@@ -1599,7 +1942,8 @@ export class ShushCallEngine {
       if (
         this.session &&
         this.session.callId === callId &&
-        this.session.state === 'reconnecting'
+        this.session.state === 'reconnecting' &&
+        !this.relayModeActive
       ) {
         this.enterReconnectingState(callId, peerId);
       }
@@ -1622,7 +1966,7 @@ export class ShushCallEngine {
         if (this.pc === pc && typeof pc.setConfiguration === 'function') {
           pc.setConfiguration({
             iceServers: freshServers,
-            iceCandidatePoolSize: 6,
+            iceCandidatePoolSize: 4,
             bundlePolicy: 'max-bundle',
             rtcpMuxPolicy: 'require',
           });
@@ -1632,8 +1976,6 @@ export class ShushCallEngine {
       }
     }
 
-    // Impolite peer (or either peer on attempt >= 2) creates the ICE-restart offer;
-    // polite peer asks impolite peer first to minimize glare.
     const attempt = this.session.reconnectAttempt || 1;
     if (this.isPolitePeer() && attempt === 1) {
       transportClient.sendCallSignal(
@@ -1655,7 +1997,6 @@ export class ShushCallEngine {
     this.lastPeerHeartbeatAt = Date.now();
     this.lastInboundBytesAt = Date.now();
 
-    // 1. Signaling heartbeat to detect sudden remote crash/power-loss
     this.heartbeatTimer = setInterval(() => {
       if (!this.session || this.session.callId !== callId || this.session.state === 'ended') {
         return;
@@ -1664,13 +2005,16 @@ export class ShushCallEngine {
 
       const now = Date.now();
       const silenceMs = Math.min(now - this.lastPeerHeartbeatAt, now - this.lastInboundBytesAt);
-      if (silenceMs > PEER_DEAD_TIMEOUT_MS && this.session.state === 'reconnecting') {
+      if (
+        silenceMs > PEER_DEAD_TIMEOUT_MS &&
+        (this.session.state === 'reconnecting' || this.relayModeActive)
+      ) {
         this.finalizeCall('failed', { sendHangup: true });
       }
     }, HEARTBEAT_INTERVAL_MS);
 
-    // 2. Smooth RTCPeerConnection.getStats() adaptive quality & bitrate scaling
     this.statsTimer = setInterval(async () => {
+      if (this.relayModeActive) return;
       const pc = this.pc;
       const current = this.session;
       if (!pc || !current || current.callId !== callId || current.state === 'ended') return;
@@ -1705,7 +2049,6 @@ export class ShushCallEngine {
         }
         this.lastPacketStats = { lost: packetsLost, received: packetsReceived, bytesReceived };
 
-        // Classify real network quality cleanly
         let quality: CallNetworkQuality = 'excellent';
         if (current.state === 'reconnecting' || lossRatio > 0.12 || rttMs > 550) {
           quality = 'poor';
@@ -1719,7 +2062,6 @@ export class ShushCallEngine {
           this.updateSession({ networkQuality: quality });
         }
 
-        // Smooth 4-tier video bitrate ladder (never kills camera abruptly on transient jitter!)
         if (current.mode === 'video' && current.state === 'connected') {
           const lowData = this.ctx?.isLowDataMode() || false;
           const maxCap = lowData ? 420_000 : 1_150_000;
@@ -1730,7 +2072,6 @@ export class ShushCallEngine {
             this.currentVideoBitrateCap = Math.max(140_000, Math.round(this.currentVideoBitrateCap * 0.55));
             await configureMediaSenders(pc, true, this.currentVideoBitrateCap);
 
-            // Only pause video for voice-first protection after 3 consecutive poor intervals (~9s)
             if (this.consecutivePoorIntervals >= 3 && current.isVideoEnabled && !current.voiceFirstFallback) {
               this.localStream?.getVideoTracks().forEach((t) => {
                 t.enabled = false;

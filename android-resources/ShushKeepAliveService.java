@@ -384,15 +384,31 @@ public class ShushKeepAliveService extends Service {
                 body = "Missed " + mode + " call";
             } else if ("signal:receive".equals(type)) {
                 JSONObject sig = obj.optJSONObject("signal");
+                String callEvent = sig != null ? sig.optString("callEvent", "") : "";
                 JSONObject sdp = sig != null ? sig.optJSONObject("sdp") : null;
-                if (sdp != null && "offer".equals(sdp.optString("type", ""))) {
-                    String sigId = obj.optString("signalId", String.valueOf(System.currentTimeMillis()));
-                    String fromId = obj.optString("fromRendezvousId", "peer");
+                String fromId = obj.optString("fromRendezvousId", "peer");
+                String callId = sig != null ? sig.optString("callId", "") : "";
+
+                if ("hangup".equals(callEvent) || "decline".equals(callEvent)) {
+                    NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (nm != null) {
+                        int cancelId = ("call:" + fromId).hashCode();
+                        nm.cancel(cancelId == NOTIF_ID_FOREGROUND ? cancelId + 1 : cancelId);
+                    }
+                    return;
+                }
+
+                if ("invite".equals(callEvent) || (sdp != null && "offer".equals(sdp.optString("type", "")))) {
+                    String sigId = !callId.isEmpty()
+                            ? callId
+                            : obj.optString("signalId", String.valueOf(System.currentTimeMillis()));
                     dedupeKey = "call:" + sigId;
                     notifGroupKey = "call:" + fromId;
                     JSONObject meta = obj.optJSONObject("callMeta");
                     title = meta != null ? meta.optString("callerName", "Incoming call") : "Incoming call";
-                    String mode = meta != null ? meta.optString("mode", "voice") : "voice";
+                    String mode = sig != null && !sig.optString("mode", "").isEmpty()
+                            ? sig.optString("mode", "voice")
+                            : (meta != null ? meta.optString("mode", "voice") : "voice");
                     body = "Incoming " + mode + " call…";
                     isCall = true;
                 } else {

@@ -2005,6 +2005,9 @@ export default function App() {
       signal: (sig: IncomingSignal) => {
         void callEngine.handleIncomingSignal(sig);
       },
+      callMedia: ({ fromRendezvousId, frame }) => {
+        callEngine.handleIncomingMediaFrame(fromRendezvousId, frame);
+      },
     });
 
     transportClient.connect(
