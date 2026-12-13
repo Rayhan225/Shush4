@@ -1,0 +1,42 @@
+{
+  "id": "/",
+  "name": "Shush",
+  "short_name": "Shush",
+  "description": "Private, invite-only mobile messenger built for speed, battery efficiency, and effortless security.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#09121E",
+  "background_color": "#09121E",
+  "categories": ["social", "communication"],
+  "icons": [
+    {
+      "src": "/shush-app-icon-fullbleed.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/shush-app-icon-fullbleed.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/shush-notification-icon.svg",
+      "sizes": "96x96",
+      "type": "image/svg+xml",
+      "purpose": "monochrome"
+    }
+  ],
+  "share_target": {
+    "action": "/",
+    "method": "GET",
+    "params": {
+      "title": "share_title",
+      "text": "share_text",
+      "url": "share_url"
+    }
+  }
+}

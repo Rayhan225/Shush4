@@ -1,0 +1,30 @@
+{
+  "appId": "app.shush.messenger",
+  "appName": "Shush",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "allowNavigation": [
+      "accounts.google.com",
+      "*.google.com",
+      "*.googleapis.com",
+      "*.firebaseapp.com"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#000000",
+    "captureInput": false,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_shush",
+      "iconColor": "#FF6B3D"
+    },
+    "SplashScreen": {
+      "backgroundColor": "#0B1320",
+      "showSpinner": false
+    }
+  }
+}

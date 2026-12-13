@@ -1,0 +1,6 @@
+{
+  "name": "Shush",
+  "description": "Privacy-first, invite-only mobile messenger with hardened on-device vault encryption, adaptive P2P and offline mesh routing, and low-latency HD calling.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
