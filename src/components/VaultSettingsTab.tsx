@@ -58,6 +58,7 @@ import {
 import { SHUSH_THEMES } from '../data/themes';
 import type { DevicePowerNetworkState } from '../hooks/useDevicePowerNetwork';
 import { getShushAndroidBridge } from '../config/relayEndpoint';
+import { hapticTick } from '../transport/transportClient';
 import { useBackHandler } from '../utils/backNavigation';
 import { SUPPORTED_LANGUAGES, getDefaultPreferredLanguage } from '../utils/translator';
 import {

@@ -96,6 +96,7 @@ export interface ShushAndroidBridge {
   startKeepAliveService?: (rendezvousId: string) => void;
   stopKeepAliveService?: () => void;
   clearNotifications?: () => void;
+  setCallAudioMode?: (inCall: boolean, speakerOn: boolean) => void;
   saveFileToDownloads?: (dataUrl: string, fileName: string, mimeType: string) => boolean;
 }
 

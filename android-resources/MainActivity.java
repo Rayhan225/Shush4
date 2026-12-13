@@ -13,6 +13,8 @@ import android.content.IntentSender;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -164,6 +166,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         ShushKeepAliveService.isAppForeground = false;
+        applyCallAudioMode(false, false);
         super.onDestroy();
         mediaExecutor.shutdownNow();
         if (connectivityManager != null && networkCallback != null) {
@@ -173,6 +176,48 @@ public class MainActivity extends BridgeActivity {
                 // Already unregistered
             }
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyCallAudioMode(boolean inCall, boolean speakerOn) {
+        runOnUiThread(() -> {
+            try {
+                AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (am == null) return;
+                if (!inCall) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        am.clearCommunicationDevice();
+                    } else {
+                        am.setSpeakerphoneOn(false);
+                    }
+                    am.setMode(AudioManager.MODE_NORMAL);
+                    return;
+                }
+                am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    List<AudioDeviceInfo> devices = am.getAvailableCommunicationDevices();
+                    int targetType = speakerOn
+                            ? AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                            : AudioDeviceInfo.TYPE_BUILTIN_EARPIECE;
+                    AudioDeviceInfo chosen = null;
+                    for (AudioDeviceInfo dev : devices) {
+                        if (dev.getType() == targetType) {
+                            chosen = dev;
+                            break;
+                        }
+                    }
+                    if (chosen != null) {
+                        am.setCommunicationDevice(chosen);
+                    } else if (!speakerOn) {
+                        am.clearCommunicationDevice();
+                    }
+                } else {
+                    am.setSpeakerphoneOn(speakerOn);
+                }
+            } catch (Exception ignored) {
+                // Keep default audio routing on unsupported devices
+            }
+        });
     }
 
     private void registerBackNavigationHandler() {
@@ -1583,6 +1628,11 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void clearNotifications() {
             ShushKeepAliveService.clearAlertNotifications(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void setCallAudioMode(boolean inCall, boolean speakerOn) {
+            applyCallAudioMode(inCall, speakerOn);
         }
 
         @JavascriptInterface

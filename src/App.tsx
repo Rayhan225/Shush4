@@ -74,8 +74,8 @@ import {
   type IncomingSignal,
   type TransportConnectionState,
 } from './transport/transportClient';
+import { callEngine } from './transport/callEngine';
 import {
-  apiUrl,
   getPublicShareOrigin,
   getShushAndroidBridge,
 } from './config/relayEndpoint';
@@ -106,101 +106,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 function isBlockedPeer(vault: VaultData | null | undefined, rendezvousId: string): boolean {
   if (!vault || !rendezvousId) return false;
   return Boolean(vault.blockedContacts?.some((b) => b.rendezvousId === rendezvousId));
-}
-
-const CALL_ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun.cloudflare.com:3478' },
-];
-
-let cachedIceServers: { servers: RTCIceServer[]; fetchedAt: number } | null = null;
-
-async function getCallIceServers(): Promise<RTCIceServer[]> {
-  if (cachedIceServers && Date.now() - cachedIceServers.fetchedAt < 5 * 60_000) {
-    return cachedIceServers.servers;
-  }
-  const servers: RTCIceServer[] = [...CALL_ICE_SERVERS];
-  const envTurnUrl = (import.meta.env.VITE_TURN_URL as string | undefined)?.trim();
-  if (envTurnUrl) {
-    servers.push({
-      urls: envTurnUrl.split(',').map((s) => s.trim()).filter(Boolean),
-      username: (import.meta.env.VITE_TURN_USERNAME as string | undefined)?.trim() || undefined,
-      credential: (import.meta.env.VITE_TURN_CREDENTIAL as string | undefined)?.trim() || undefined,
-    });
-  }
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1500);
-    const res = await fetch(apiUrl('/api/ice-servers'), { signal: controller.signal });
-    clearTimeout(timer);
-    if (res.ok) {
-      const json = (await res.json()) as { iceServers?: RTCIceServer[] };
-      if (Array.isArray(json.iceServers) && json.iceServers.length > 0) {
-        const merged = [...json.iceServers];
-        if (envTurnUrl) {
-          merged.push(servers[servers.length - 1]);
-        }
-        cachedIceServers = { servers: merged, fetchedAt: Date.now() };
-        return merged;
-      }
-    }
-  } catch {
-    // Fall back to default STUN + env TURN
-  }
-  cachedIceServers = { servers, fetchedAt: Date.now() };
-  return servers;
-}
-
-function preferOpusFecSdp(sdp?: string): string | undefined {
-  if (!sdp) return sdp;
-  const lines = sdp.split('\r\n');
-  let opusPt: string | null = null;
-  for (const line of lines) {
-    const m = /^a=rtpmap:(\d+)\s+opus\/48000/i.exec(line);
-    if (m) {
-      opusPt = m[1];
-      break;
-    }
-  }
-  if (!opusPt) return sdp;
-  const fmtpPrefix = `a=fmtp:${opusPt} `;
-  let foundFmtp = false;
-  const updated = lines.map((line) => {
-    if (!line.startsWith(fmtpPrefix)) return line;
-    foundFmtp = true;
-    let out = line;
-    if (!/useinbandfec=1/i.test(out)) out += ';useinbandfec=1';
-    if (!/usedtx=1/i.test(out)) out += ';usedtx=1';
-    if (!/maxaveragebitrate=/i.test(out)) out += ';maxaveragebitrate=24000';
-    return out;
-  });
-  if (!foundFmtp) {
-    const rtpmapIdx = updated.findIndex((l) => l.startsWith(`a=rtpmap:${opusPt} `));
-    if (rtpmapIdx >= 0) {
-      updated.splice(rtpmapIdx + 1, 0, `${fmtpPrefix}minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=24000`);
-    }
-  }
-  return updated.join('\r\n');
-}
-
-async function applyOpusSpeechPriority(pc: RTCPeerConnection, lowBitrate: boolean): Promise<void> {
-  const audioSender = pc.getSenders().find((s) => s.track?.kind === 'audio');
-  if (!audioSender) return;
-  try {
-    if (audioSender.track && 'contentHint' in audioSender.track) {
-      audioSender.track.contentHint = 'speech';
-    }
-    const params = audioSender.getParameters();
-    if (params.encodings && params.encodings.length > 0) {
-      params.encodings[0].maxBitrate = lowBitrate ? 12_000 : 24_000;
-      (params.encodings[0] as RTCRtpEncodingParameters & { networkPriority?: string }).networkPriority = 'high';
-      await audioSender.setParameters(params);
-    }
-  } catch {
-    // Ignore unsupported sender parameter controls
-  }
 }
 
 function collectMediaIds(messages: ChatMessage[] = []): string[] {
@@ -325,18 +230,8 @@ export default function App() {
   const pingClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
-  const activeCallRef = useRef<ActiveCallSession | null>(null);
-  activeCallRef.current = activeCall;
-  const callIceRestartedRef = useRef(false);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
-  const callPcRef = useRef<RTCPeerConnection | null>(null);
-  const callStatsTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const lastPacketStatsRef = useRef<{ lost: number; received: number } | null>(null);
-  const pendingOfferRef = useRef<{ fromRendezvousId: string; sdp: RTCSessionDescriptionInit } | null>(null);
-  const pendingIceCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
-  const remoteStreamRef = useRef<MediaStream | null>(null);
-  const callFacingModeRef = useRef<'user' | 'environment'>('user');
   const suppressNextLeaveLockUntilRef = useRef<number>(0);
 
   const phoneStageRef = useRef<HTMLDivElement | null>(null);
@@ -361,6 +256,11 @@ export default function App() {
   }, []);
 
   // Root-level Android back navigation (strictly ONE state back at a time)
+  useBackHandler(
+    Boolean(activeCall && !activeCall.isPiP && activeCall.state !== 'ended'),
+    95,
+    () => callEngine.togglePiP()
+  );
   useBackHandler(Boolean(pendingExternalShare), 86, () => setPendingExternalShare(''));
   useBackHandler(
     !isLocked && !openChatId && !addContactOpen && !pendingExternalShare && activeTab !== 'chats',
@@ -693,26 +593,7 @@ export default function App() {
   );
 
   const teardownCallMedia = useCallback(() => {
-    if (callStatsTimerRef.current) {
-      clearInterval(callStatsTimerRef.current);
-      callStatsTimerRef.current = null;
-    }
-    lastPacketStatsRef.current = null;
-    callIceRestartedRef.current = false;
-    callPcRef.current?.close();
-    callPcRef.current = null;
-    pendingOfferRef.current = null;
-    pendingIceCandidatesRef.current.clear();
-    remoteStreamRef.current = null;
-    callFacingModeRef.current = 'user';
-    setLocalStream((prev) => {
-      prev?.getTracks().forEach((t) => t.stop());
-      return null;
-    });
-    setRemoteStream((prev) => {
-      prev?.getTracks().forEach((t) => t.stop());
-      return null;
-    });
+    callEngine.endCall();
   }, []);
 
   // Lock vault cleanly, zeroize RAM DEK & ephemeral per-chat session keys
@@ -748,7 +629,7 @@ export default function App() {
           setPrivacyBlurred(true);
         }
         const suppressLock =
-          Date.now() < suppressNextLeaveLockUntilRef.current || Boolean(callPcRef.current);
+          Date.now() < suppressNextLeaveLockUntilRef.current || callEngine.hasActiveCall();
         if (current.settings.lockOnLeave && !suppressLock) {
           leftAppAtRef.current = Date.now();
           if (current.settings.leaveLockDelaySeconds === 0) {
@@ -764,7 +645,7 @@ export default function App() {
           leftAt &&
           current.settings.leaveLockDelaySeconds > 0 &&
           Date.now() >= suppressNextLeaveLockUntilRef.current &&
-          !callPcRef.current
+          !callEngine.hasActiveCall()
         ) {
           const awaySec = (Date.now() - leftAt) / 1000;
           if (awaySec >= current.settings.leaveLockDelaySeconds) {
@@ -825,6 +706,7 @@ export default function App() {
         setConnectionState('offline');
       } else {
         transportClient.reconnectNow();
+        callEngine.onNetworkOrTransportRecovered();
       }
     };
 
@@ -956,120 +838,91 @@ export default function App() {
   }, [transmitMessage]);
 
   const handleEndCall = useCallback(() => {
-    setActiveCall((current) => {
-      if (!current) return null;
-      const elapsed =
-        current.state === 'connected'
-          ? Math.max(1, Math.floor((Date.now() - current.startedAt) / 1000))
-          : 0;
-      const contact = vaultDataRef.current?.contacts.find((c) => c.id === current.contactId);
-      const myName = vaultDataRef.current?.identity.displayName || 'Contact';
-      if (contact) {
-        transportClient.sendCallSignal(contact.rendezvousId, { callEvent: 'hangup' });
-        if (elapsed === 0 && current.direction === 'outgoing') {
-          transportClient.sendMissedCallNotice({
-            targetRendezvousId: contact.rendezvousId,
-            senderDisplayName: myName,
-            mode: current.mode,
-          });
-        }
-      }
-      mutateVault((prev) => ({
-        ...prev,
-        calls: [
-          {
-            id: `call-${Date.now()}`,
-            contactId: current.contactId,
-            direction: elapsed === 0 && current.direction === 'incoming' ? 'missed' : current.direction,
-            mode: current.mode,
-            durationSec: elapsed,
-            timestamp: Date.now(),
-          },
-          ...prev.calls,
-        ],
-      }));
-      return null;
-    });
-    teardownCallMedia();
-  }, [mutateVault, teardownCallMedia]);
+    callEngine.endCall();
+  }, []);
 
-  // Concept 4: Real RTCPeerConnection.getStats() voice-first adaptive protection during video calls
+  // Configure the zero-drop WebRTC Call Engine once & keep callbacks fresh
   useEffect(() => {
-    if (activeCall?.state !== 'connected' || activeCall.mode !== 'video') {
-      if (callStatsTimerRef.current) {
-        clearInterval(callStatsTimerRef.current);
-        callStatsTimerRef.current = null;
-      }
-      return;
-    }
-
-    const timer = setInterval(async () => {
-      const pc = callPcRef.current;
-      if (!pc) return;
-      try {
-        const stats = await pc.getStats();
-        let packetsLost = 0;
-        let packetsReceived = 0;
-        let rttMs = 0;
-
-        stats.forEach((report) => {
-          if (report.type === 'inbound-rtp' && report.kind === 'audio') {
-            packetsLost += Number(report.packetsLost || 0);
-            packetsReceived += Number(report.packetsReceived || 0);
-          }
-          if (report.type === 'candidate-pair' && report.state === 'succeeded') {
-            rttMs = Math.max(rttMs, Number(report.currentRoundTripTime || 0) * 1000);
-          }
+    callEngine.configure({
+      getMyIdentity: () => {
+        const id = vaultDataRef.current?.identity;
+        if (!id) return null;
+        return {
+          rendezvousId: id.rendezvousId,
+          displayName: id.displayName,
+          handle: id.handle,
+        };
+      },
+      resolveContactByRendezvousId: (rendezvousId, meta) => {
+        const current = vaultDataRef.current;
+        if (!current) return null;
+        const existing = current.contacts.find((c) => c.rendezvousId === rendezvousId);
+        if (existing) {
+          return {
+            id: existing.id,
+            displayName: getContactDisplayName(existing),
+            rendezvousId: existing.rendezvousId,
+          };
+        }
+        // Auto-create contact on incoming call so a caller who just added us is never silently ignored
+        const name = (meta?.callerName || 'Contact').trim().slice(0, 48);
+        const handle = (meta?.callerHandle || `${name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'peer'}#0000`).trim();
+        const initials = name
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 2)
+          .map((w) => w[0]?.toUpperCase() || '')
+          .join('') || 'S';
+        const newContact: Contact = {
+          id: `c-${rendezvousId.slice(0, 12)}`,
+          displayName: name,
+          handle,
+          rendezvousId,
+          initials,
+          accentTone: pickToneForString(rendezvousId),
+          fingerprint: formatSafetyFingerprint(rendezvousId),
+          favorite: false,
+          isOnline: true,
+          unreadCount: 0,
+        };
+        mutateVault((prev) => {
+          if (prev.contacts.some((c) => c.rendezvousId === rendezvousId)) return prev;
+          return {
+            ...prev,
+            contacts: [newContact, ...prev.contacts],
+          };
         });
-
-        let lossRatio = 0;
-        if (lastPacketStatsRef.current) {
-          const dLost = Math.max(0, packetsLost - lastPacketStatsRef.current.lost);
-          const dRecv = Math.max(0, packetsReceived - lastPacketStatsRef.current.received);
-          const total = dLost + dRecv;
-          if (total > 8) lossRatio = dLost / total;
-        }
-        lastPacketStatsRef.current = { lost: packetsLost, received: packetsReceived };
-
-        const weakLink = lossRatio > 0.06 || rttMs > 450;
-        const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
-
-        if (weakLink) {
-          if (videoSender) {
-            try {
-              const params = videoSender.getParameters();
-              if (params.encodings && params.encodings[0]) {
-                params.encodings[0].maxBitrate = 140_000;
-                await videoSender.setParameters(params);
-              }
-            } catch {
-              // Ignore unsupported bitrate control
-            }
-          }
-          localStream?.getVideoTracks().forEach((t) => {
-            t.enabled = false;
-          });
-          setActiveCall((c) => (c ? { ...c, voiceFirstFallback: true, isVideoEnabled: false } : null));
-        } else if (lossRatio < 0.02 && rttMs < 240) {
-          setActiveCall((c) => {
-            if (!c || !c.voiceFirstFallback) return c;
-            localStream?.getVideoTracks().forEach((t) => {
-              t.enabled = true;
-            });
-            return { ...c, voiceFirstFallback: false, isVideoEnabled: true };
-          });
-        }
-      } catch {
-        // Ignore transient stats errors
-      }
-    }, 3000);
-
-    callStatsTimerRef.current = timer;
-    return () => {
-      clearInterval(timer);
-      callStatsTimerRef.current = null;
-    };
-  }, [activeCall?.state, activeCall?.mode, localStream]);
+        return {
+          id: newContact.id,
+          displayName: newContact.displayName,
+          rendezvousId: newContact.rendezvousId,
+        };
+      },
+      isBlocked: (rendezvousId) => isBlockedPeer(vaultDataRef.current, rendezvousId),
+      isLowDataMode: () =>
+        Boolean(
+          vaultDataRef.current?.settings.dataSaverCalls || powerNet.effectiveBandwidthSaver
+        ),
+      onSnapshot: ({ session, localStream: ls, remoteStream: rs }) => {
+        setActiveCall(session);
+        setLocalStream(ls);
+        setRemoteStream(rs);
+      },
+      onCallRecord: (rec) => {
+        mutateVault((prev) => ({
+          ...prev,
+          calls: [
+            {
+              id: `call-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              ...rec,
+            },
+            ...prev.calls,
+          ],
+        }));
+      },
+      onNotify: (msg) => notify(msg),
+    });
+  }, [mutateVault, notify, powerNet.effectiveBandwidthSaver]);
 
   // Upgrade a photo from Light -> Resumable Chunked HD, replacing Light in place
   const handleUpgradePhotoToHd = useCallback(
@@ -1273,6 +1126,7 @@ export default function App() {
         transportClient.checkPresence(contactIds);
         void flushQueuedOutbox();
         void syncMomentsToContacts(current, current.contacts);
+        callEngine.onNetworkOrTransportRecovered();
 
         if (onlinePeers.length > 0) {
           const onlineSet = new Set(onlinePeers);
@@ -2148,142 +2002,8 @@ export default function App() {
           return { ...prev, messages: nextMessages };
         });
       },
-      signal: async (sig: IncomingSignal) => {
-        const currentVault = vaultDataRef.current;
-        if (!currentVault || isBlockedPeer(currentVault, sig.fromRendezvousId)) return;
-        const contact = currentVault.contacts.find((c) => c.rendezvousId === sig.fromRendezvousId);
-
-        if (sig.signal.callEvent === 'ice-restart-request') {
-          const pc = callPcRef.current;
-          if (pc && pc.signalingState === 'stable') {
-            try {
-              const restartOffer = await pc.createOffer({ iceRestart: true });
-              const tunedSdp = preferOpusFecSdp(restartOffer.sdp);
-              await pc.setLocalDescription({ type: restartOffer.type, sdp: tunedSdp });
-              transportClient.sendCallSignal(sig.fromRendezvousId, {
-                sdp: pc.localDescription?.toJSON(),
-              });
-            } catch {
-              // Ignore transient restart error
-            }
-          }
-          return;
-        }
-
-        if (sig.signal.callEvent === 'hangup') {
-          pendingIceCandidatesRef.current.delete(sig.fromRendezvousId);
-          setActiveCall((curr) => {
-            if (curr && curr.direction === 'incoming' && curr.state === 'ringing') {
-              mutateVault((prev) => ({
-                ...prev,
-                calls: [
-                  {
-                    id: `call-${Date.now()}`,
-                    contactId: curr.contactId,
-                    direction: 'missed',
-                    mode: curr.mode,
-                    durationSec: 0,
-                    timestamp: Date.now(),
-                  },
-                  ...prev.calls,
-                ],
-              }));
-            }
-            return null;
-          });
-          teardownCallMedia();
-          return;
-        }
-
-        if (sig.signal.sdp) {
-          const desc = sig.signal.sdp as RTCSessionDescriptionInit;
-          if (desc.type === 'offer' && contact) {
-            // Mid-call renegotiation (e.g. peer turned on video or restarted ICE during a call)
-            if (callPcRef.current && callPcRef.current.signalingState !== 'closed') {
-              try {
-                await callPcRef.current.setRemoteDescription(new RTCSessionDescription(desc));
-                const answer = await callPcRef.current.createAnswer();
-                await callPcRef.current.setLocalDescription(answer);
-                transportClient.sendCallSignal(sig.fromRendezvousId, {
-                  sdp: callPcRef.current.localDescription?.toJSON(),
-                });
-                const hasVideoLine = Boolean(desc.sdp && /\r?\nm=video\s/i.test(desc.sdp));
-                if (hasVideoLine) {
-                  setActiveCall((c) => (c ? { ...c, isVideoEnabled: true, mode: 'video', voiceFirstFallback: false } : null));
-                }
-              } catch {
-                // Ignore stale renegotiation offer
-              }
-              return;
-            }
-            pendingOfferRef.current = { fromRendezvousId: sig.fromRendezvousId, sdp: desc };
-            const mode = sig.callMeta?.mode || 'voice';
-            setActiveCall({
-              contactId: contact.id,
-              mode,
-              direction: 'incoming',
-              state: 'ringing',
-              startedAt: Date.now(),
-              isMuted: false,
-              isSpeakerOn: true,
-              isVideoEnabled: mode === 'video',
-              isPiP: false,
-            });
-            hapticTick([40, 80, 40]);
-            if (document.visibilityState === 'hidden') {
-              showShushNotification(
-                getContactDisplayName(contact),
-                mode === 'video' ? 'Incoming video call…' : 'Incoming voice call…',
-                `incoming-call-${contact.id}`,
-                { requireInteraction: true }
-              );
-            }
-          } else if (desc.type === 'answer' && callPcRef.current) {
-            if (callPcRef.current.signalingState !== 'have-local-offer') {
-              return;
-            }
-            try {
-              await callPcRef.current.setRemoteDescription(new RTCSessionDescription(desc));
-            } catch {
-              return;
-            }
-            const queuedIce = pendingIceCandidatesRef.current.get(sig.fromRendezvousId) || [];
-            pendingIceCandidatesRef.current.delete(sig.fromRendezvousId);
-            for (const cand of queuedIce) {
-              try {
-                await callPcRef.current.addIceCandidate(new RTCIceCandidate(cand));
-              } catch {
-                // Ignore stale ICE
-              }
-            }
-            const pcState = callPcRef.current.iceConnectionState;
-            const isConnectedNow = pcState === 'connected' || pcState === 'completed';
-            setActiveCall((c) =>
-              c
-                ? {
-                    ...c,
-                    state: isConnectedNow ? 'connected' : c.state === 'ringing' ? 'connecting' : c.state,
-                    startedAt: isConnectedNow && c.state !== 'connected' ? Date.now() : c.startedAt,
-                  }
-                : null
-            );
-          }
-        } else if (sig.signal.candidate) {
-          const cand = sig.signal.candidate as RTCIceCandidateInit;
-          if (callPcRef.current && callPcRef.current.remoteDescription) {
-            try {
-              await callPcRef.current.addIceCandidate(new RTCIceCandidate(cand));
-            } catch {
-              // Ignore late ICE candidates
-            }
-          } else {
-            const list = pendingIceCandidatesRef.current.get(sig.fromRendezvousId) || [];
-            if (list.length < 40) {
-              list.push(cand);
-              pendingIceCandidatesRef.current.set(sig.fromRendezvousId, list);
-            }
-          }
-        }
+      signal: (sig: IncomingSignal) => {
+        void callEngine.handleIncomingSignal(sig);
       },
     });
 
@@ -2992,307 +2712,24 @@ export default function App() {
       const contact = currentVault.contacts.find((c) => c.id === contactId);
       if (!contact) return;
 
-      if (!contact.isOnline) {
-        // Offline missed call message relay: log locally & queue missed call notice for when peer reconnects
-        const now = Date.now();
-        mutateVault((prev) => ({
-          ...prev,
-          calls: [
-            {
-              id: `call-${now}`,
-              contactId,
-              direction: 'outgoing',
-              mode,
-              durationSec: 0,
-              timestamp: now,
-            },
-            ...prev.calls,
-          ],
-        }));
-        transportClient.sendMissedCallNotice({
-          targetRendezvousId: contact.rendezvousId,
-          senderDisplayName: currentVault.identity.displayName,
-          mode,
-        });
-        hapticTick(10);
-        notify(`${getContactDisplayName(contact)} is offline — sent a missed call notice.`);
-        return;
-      }
-
-      hapticTick(14);
-      setActiveCall({
-        contactId,
-        mode,
-        direction: 'outgoing',
-        state: 'ringing',
-        startedAt: Date.now(),
-        isMuted: false,
-        isSpeakerOn: true,
-        isVideoEnabled: mode === 'video',
-        isPiP: false,
-      });
-
-      const useLowVideo =
-        currentVault.settings.dataSaverCalls || powerNet.effectiveBandwidthSaver;
-      let stream: MediaStream | null = null;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-          video:
-            mode === 'video'
-              ? useLowVideo
-                ? { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 20 } }
-                : { width: { ideal: 1280 }, height: { ideal: 720 } }
-              : false,
-        });
-        if (!activeCallRef.current || activeCallRef.current.contactId !== contactId) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        setLocalStream(stream);
-      } catch {
-        notify('Allow microphone/camera access to place calls.');
-        setActiveCall(null);
-        return;
-      }
-
-      try {
-        const iceServers = await getCallIceServers();
-        if (!activeCallRef.current || activeCallRef.current.contactId !== contactId) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        const pc = new RTCPeerConnection({
-          iceServers,
-          iceCandidatePoolSize: 4,
-          bundlePolicy: 'max-bundle',
-          rtcpMuxPolicy: 'require',
-        });
-        callPcRef.current = pc;
-        callIceRestartedRef.current = false;
-        stream.getTracks().forEach((track) => pc.addTrack(track, stream!));
-        void applyOpusSpeechPriority(pc, useLowVideo);
-        pc.ontrack = (ev) => {
-          const rStream = remoteStreamRef.current || new MediaStream();
-          if (!rStream.getTracks().some((t) => t.id === ev.track.id)) {
-            rStream.addTrack(ev.track);
-          }
-          remoteStreamRef.current = rStream;
-          setRemoteStream(new MediaStream(rStream.getTracks()));
-          ev.track.onunmute = () => {
-            if (remoteStreamRef.current) {
-              setRemoteStream(new MediaStream(remoteStreamRef.current.getTracks()));
-            }
-          };
-        };
-        pc.onicecandidate = (ev) => {
-          if (ev.candidate) {
-            transportClient.sendCallSignal(contact.rendezvousId, {
-              candidate: ev.candidate.toJSON(),
-            });
-          }
-        };
-        let iceRestartTimer: ReturnType<typeof setTimeout> | null = null;
-        const triggerIceRestart = async () => {
-          if (pc.signalingState !== 'stable') return;
-          try {
-            const restartOffer = await pc.createOffer({ iceRestart: true });
-            const tunedSdp = preferOpusFecSdp(restartOffer.sdp);
-            await pc.setLocalDescription({ type: restartOffer.type, sdp: tunedSdp });
-            transportClient.sendCallSignal(contact.rendezvousId, {
-              sdp: pc.localDescription?.toJSON(),
-            });
-          } catch {
-            // Keep call alive for next network recovery event
-          }
-        };
-        const handleStateUpdate = () => {
-          const ice = pc.iceConnectionState;
-          const conn = pc.connectionState;
-          if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
-            if (iceRestartTimer) {
-              clearTimeout(iceRestartTimer);
-              iceRestartTimer = null;
-            }
-            callIceRestartedRef.current = false;
-            setActiveCall((c) =>
-              c && c.state !== 'connected' ? { ...c, state: 'connected', startedAt: Date.now() } : c
-            );
-          } else if (ice === 'disconnected') {
-            if (!iceRestartTimer) {
-              iceRestartTimer = setTimeout(() => {
-                iceRestartTimer = null;
-                void triggerIceRestart();
-              }, 2200);
-            }
-          } else if (ice === 'failed' || conn === 'failed') {
-            if (iceRestartTimer) {
-              clearTimeout(iceRestartTimer);
-              iceRestartTimer = null;
-            }
-            if (!callIceRestartedRef.current) {
-              callIceRestartedRef.current = true;
-              void triggerIceRestart();
-            } else {
-              notify('Waiting for network path (strict NAT/firewall may need a TURN relay).');
-            }
-          }
-        };
-        pc.oniceconnectionstatechange = handleStateUpdate;
-        pc.onconnectionstatechange = handleStateUpdate;
-        const offer = await pc.createOffer();
-        const tunedOfferSdp = preferOpusFecSdp(offer.sdp);
-        await pc.setLocalDescription({ type: offer.type, sdp: tunedOfferSdp });
-        transportClient.sendCallSignal(
-          contact.rendezvousId,
-          { sdp: pc.localDescription?.toJSON() },
-          {
-            mode,
-            callerName: currentVault.identity.displayName,
-            callerHandle: currentVault.identity.handle,
-          }
-        );
-      } catch {
-        handleEndCall();
-      }
+      // Never refuse to place a call based on stale/hidden presence (just like WhatsApp):
+      // always attempt to reach the peer ("Calling..." -> "Ringing..."), and if they don't answer
+      // within 45s or caller cancels, log & send a missed-call notice automatically.
+      await callEngine.startOutgoingCall(
+        {
+          id: contact.id,
+          displayName: getContactDisplayName(contact),
+          rendezvousId: contact.rendezvousId,
+        },
+        mode
+      );
     },
-    [handleEndCall, notify, powerNet.effectiveBandwidthSaver]
+    []
   );
 
-  const handleAcceptIncomingCall = useCallback(async () => {
-    const offerInfo = pendingOfferRef.current;
-    if (!offerInfo || !activeCall) return;
-
-    const currentVault = vaultDataRef.current;
-    const useLowVideo =
-      currentVault?.settings.dataSaverCalls || powerNet.effectiveBandwidthSaver;
-
-    setActiveCall((c) => (c ? { ...c, state: 'connecting' } : null));
-    let stream: MediaStream | null = null;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video:
-          activeCall.mode === 'video'
-            ? useLowVideo
-              ? { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 20 } }
-              : { width: { ideal: 1280 }, height: { ideal: 720 } }
-            : false,
-      });
-      setLocalStream(stream);
-    } catch {
-      notify('Microphone access is required to answer.');
-      handleEndCall();
-      return;
-    }
-
-    try {
-      const iceServers = await getCallIceServers();
-      if (!activeCallRef.current) {
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
-      const pc = new RTCPeerConnection({
-        iceServers,
-        iceCandidatePoolSize: 4,
-        bundlePolicy: 'max-bundle',
-        rtcpMuxPolicy: 'require',
-      });
-      callPcRef.current = pc;
-      pc.ontrack = (ev) => {
-        const rStream = remoteStreamRef.current || new MediaStream();
-        if (!rStream.getTracks().some((t) => t.id === ev.track.id)) {
-          rStream.addTrack(ev.track);
-        }
-        remoteStreamRef.current = rStream;
-        setRemoteStream(new MediaStream(rStream.getTracks()));
-        ev.track.onunmute = () => {
-          if (remoteStreamRef.current) {
-            setRemoteStream(new MediaStream(remoteStreamRef.current.getTracks()));
-          }
-        };
-      };
-      pc.onicecandidate = (ev) => {
-        if (ev.candidate) {
-          transportClient.sendCallSignal(offerInfo.fromRendezvousId, {
-            candidate: ev.candidate.toJSON(),
-          });
-        }
-      };
-      let iceRestartTimer: ReturnType<typeof setTimeout> | null = null;
-      const handleStateUpdate = () => {
-        const ice = pc.iceConnectionState;
-        const conn = pc.connectionState;
-        if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
-          if (iceRestartTimer) {
-            clearTimeout(iceRestartTimer);
-            iceRestartTimer = null;
-          }
-          callIceRestartedRef.current = false;
-          setActiveCall((c) =>
-            c && c.state !== 'connected' ? { ...c, state: 'connected', startedAt: Date.now() } : c
-          );
-        } else if (ice === 'disconnected') {
-          if (!iceRestartTimer) {
-            iceRestartTimer = setTimeout(() => {
-              iceRestartTimer = null;
-              transportClient.sendCallSignal(offerInfo.fromRendezvousId, {
-                callEvent: 'ice-restart-request',
-              });
-            }, 2200);
-          }
-        } else if (ice === 'failed' || conn === 'failed') {
-          if (iceRestartTimer) {
-            clearTimeout(iceRestartTimer);
-            iceRestartTimer = null;
-          }
-          if (!callIceRestartedRef.current) {
-            callIceRestartedRef.current = true;
-            transportClient.sendCallSignal(offerInfo.fromRendezvousId, {
-              callEvent: 'ice-restart-request',
-            });
-          } else {
-            notify('Waiting for network path (strict NAT/firewall may need a TURN relay).');
-          }
-        }
-      };
-      pc.oniceconnectionstatechange = handleStateUpdate;
-      pc.onconnectionstatechange = handleStateUpdate;
-
-      await pc.setRemoteDescription(new RTCSessionDescription(offerInfo.sdp));
-      stream.getTracks().forEach((track) => pc.addTrack(track, stream!));
-      void applyOpusSpeechPriority(pc, useLowVideo);
-      const queuedIce = pendingIceCandidatesRef.current.get(offerInfo.fromRendezvousId) || [];
-      pendingIceCandidatesRef.current.delete(offerInfo.fromRendezvousId);
-      for (const cand of queuedIce) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(cand));
-        } catch {
-          // Ignore stale ICE
-        }
-      }
-      const answer = await pc.createAnswer();
-      const tunedAnswerSdp = preferOpusFecSdp(answer.sdp);
-      await pc.setLocalDescription({ type: answer.type, sdp: tunedAnswerSdp });
-      transportClient.sendCallSignal(offerInfo.fromRendezvousId, {
-        sdp: pc.localDescription?.toJSON(),
-      });
-      const isConnectedNow = pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed';
-      if (isConnectedNow) {
-        setActiveCall((c) => (c ? { ...c, state: 'connected', startedAt: Date.now() } : null));
-      }
-    } catch {
-      handleEndCall();
-    }
-  }, [activeCall, handleEndCall, notify, powerNet.effectiveBandwidthSaver]);
+  const handleAcceptIncomingCall = useCallback(async (opts?: { withVideo?: boolean }) => {
+    await callEngine.acceptIncomingCall(opts);
+  }, []);
 
   // Update self profile name/photo and immediately broadcast to EVERY added contact
   const handleUpdateProfile = useCallback(
@@ -4010,10 +3447,11 @@ export default function App() {
                         }
                         onForwardMessage={(targetId, message) => {
                           if (message.type === 'gif' && message.attachment?.gifUrl) {
-                            handleSendGif(targetId, {
-                              url: message.attachment.gifUrl,
-                              title: message.text || 'GIF',
-                            });
+                            handleSendGif(
+                              targetId,
+                              message.attachment.gifUrl,
+                              message.text || 'GIF'
+                            );
                           } else if (message.type === 'sticker' && message.attachment?.stickerDataUrl) {
                             handleSendSticker(
                               targetId,
@@ -4369,81 +3807,30 @@ export default function App() {
                   localStream={localStream}
                   remoteStream={remoteStream}
                   dragContainerRef={phoneStageRef}
-                  onToggleMute={() => {
-                    setActiveCall((c) => {
-                      if (!c) return null;
-                      const nextMuted = !c.isMuted;
-                      localStream?.getAudioTracks().forEach((t) => {
-                        t.enabled = !nextMuted;
-                      });
-                      return { ...c, isMuted: nextMuted };
-                    });
-                  }}
-                  onToggleSpeaker={() =>
-                    setActiveCall((c) => (c ? { ...c, isSpeakerOn: !c.isSpeakerOn } : null))
-                  }
-                  onToggleVideo={() => {
-                    const pc = callPcRef.current;
-                    const existingTracks = localStream?.getVideoTracks() || [];
-                    if (existingTracks.length > 0) {
-                      setActiveCall((c) => {
-                        if (!c) return null;
-                        const nextVid = !c.isVideoEnabled;
-                        existingTracks.forEach((t) => {
-                          t.enabled = nextVid;
-                        });
-                        return { ...c, isVideoEnabled: nextVid, voiceFirstFallback: false };
-                      });
-                    } else if (pc && activeCallContact) {
-                      // Upgrade voice call to video mid-call
-                      void navigator.mediaDevices
-                        .getUserMedia({ video: { facingMode: callFacingModeRef.current } })
-                        .then(async (vidStream) => {
-                          const vTrack = vidStream.getVideoTracks()[0];
-                          if (!vTrack) return;
-                          const merged = new MediaStream([
-                            ...(localStream?.getTracks() || []),
-                            vTrack,
-                          ]);
-                          setLocalStream(merged);
-                          pc.addTrack(vTrack, merged);
-                          const offer = await pc.createOffer();
-                          await pc.setLocalDescription(offer);
-                          transportClient.sendCallSignal(activeCallContact.rendezvousId, {
-                            sdp: pc.localDescription?.toJSON(),
-                          });
-                          setActiveCall((c) =>
-                            c ? { ...c, isVideoEnabled: true, mode: 'video', voiceFirstFallback: false } : null
-                          );
-                        })
-                        .catch(() => notify('Allow camera access to switch to video.'));
-                    }
-                  }}
-                  onFlipCamera={() => {
-                    const pc = callPcRef.current;
-                    const nextMode = callFacingModeRef.current === 'user' ? 'environment' : 'user';
-                    callFacingModeRef.current = nextMode;
-                    void navigator.mediaDevices
-                      .getUserMedia({ video: { facingMode: { ideal: nextMode } } })
-                      .then(async (newStream) => {
-                        const newTrack = newStream.getVideoTracks()[0];
-                        if (!newTrack) return;
-                        localStream?.getVideoTracks().forEach((t) => t.stop());
-                        const audioTracks = localStream?.getAudioTracks() || [];
-                        setLocalStream(new MediaStream([...audioTracks, newTrack]));
-                        const sender = pc?.getSenders().find((s) => s.track?.kind === 'video');
-                        if (sender) {
-                          await sender.replaceTrack(newTrack);
-                        }
-                      })
-                      .catch(() => notify('Could not switch camera on this device.'));
-                  }}
-                  onTogglePiP={() => setActiveCall((c) => (c ? { ...c, isPiP: !c.isPiP } : null))}
+                  onToggleMute={() => callEngine.toggleMute()}
+                  onToggleSpeaker={() => callEngine.toggleSpeaker()}
+                  onToggleVideo={() => void callEngine.toggleVideo()}
+                  onFlipCamera={() => void callEngine.flipCamera()}
+                  onTogglePiP={() => callEngine.togglePiP()}
                   onAcceptIncoming={
                     activeCall.direction === 'incoming' && activeCall.state === 'ringing'
-                      ? () => void handleAcceptIncomingCall()
+                      ? () => void handleAcceptIncomingCall({ withVideo: activeCall.mode === 'video' })
                       : undefined
                   }
+                  onAcceptIncomingAudioOnly={
+                    activeCall.direction === 'incoming' &&
+                    activeCall.state === 'ringing' &&
+                    activeCall.mode === 'video'
+                      ? () => void handleAcceptIncomingCall({ withVideo: false })
+                      : undefined
+                  }
+                  onDeclineIncoming={
+                    activeCall.direction === 'incoming' && activeCall.state === 'ringing'
+                      ? () => callEngine.declineIncomingCall()
+                      : undefined
+                  }
+                  onAcceptVideoUpgrade={() => void callEngine.acceptVideoUpgrade()}
+                  onDismissVideoUpgrade={() => callEngine.dismissVideoUpgrade()}
                   onEndCall={handleEndCall}
                 />
               )}

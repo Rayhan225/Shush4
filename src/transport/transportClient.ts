@@ -1570,16 +1570,19 @@ export class ShushTransportClient {
   public sendCallSignal(
     targetRendezvousId: string,
     signal: Record<string, unknown>,
-    callMeta?: IncomingSignal['callMeta']
+    callMeta?: IncomingSignal['callMeta'],
+    opts?: { critical?: boolean }
   ) {
-    const signalId = `sig-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const meshFrame = {
+    if (!targetRendezvousId || !this.rendezvousId) return;
+    const signalId = `sig-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const meshFrame: Record<string, unknown> = {
       type: 'signal:receive',
       signalId,
       targetRendezvousId,
       fromRendezvousId: this.rendezvousId,
       signal,
       callMeta,
+      ts: Date.now(),
     };
     const dc = this.dataChannels.get(targetRendezvousId);
     if (dc && dc.readyState === 'open') {
@@ -1598,11 +1601,14 @@ export class ShushTransportClient {
     }
     if (this.mesh.isConnected()) {
       this.mesh.publishToPeer(targetRendezvousId, meshFrame, { queueForOffline: false });
+    } else if (opts?.critical) {
+      this.queueOrPublishMesh(targetRendezvousId, meshFrame, false, signalId);
     }
     this.sendWsRaw({
       type: 'signal:send',
       signalId,
       targetRendezvousId,
+      fromRendezvousId: this.rendezvousId,
       signal,
       callMeta,
     });
@@ -1917,13 +1923,18 @@ export class ShushTransportClient {
     try {
       let pc = this.peerConnections.get(fromPeerId);
       if (!pc) {
-        pc = new RTCPeerConnection({
-          iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+        const createdPc = new RTCPeerConnection({
+          iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' },
+            { urls: 'stun:stun.cloudflare.com:3478' },
+          ],
         });
-        this.peerConnections.set(fromPeerId, pc);
-        pc.onconnectionstatechange = () => {
-          if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-            if (this.peerConnections.get(fromPeerId) === pc) {
+        pc = createdPc;
+        this.peerConnections.set(fromPeerId, createdPc);
+        createdPc.onconnectionstatechange = () => {
+          if (createdPc.connectionState === 'failed' || createdPc.connectionState === 'closed') {
+            if (this.peerConnections.get(fromPeerId) === createdPc) {
               this.peerConnections.delete(fromPeerId);
               this.dataChannels.delete(fromPeerId);
               this.listeners.directP2PState?.(fromPeerId, false);

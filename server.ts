@@ -336,15 +336,23 @@ async function startServer() {
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
       { urls: 'stun:stun2.l.google.com:19302' },
+      { urls: 'stun:stun3.l.google.com:19302' },
+      { urls: 'stun:stun4.l.google.com:19302' },
       { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:stun.relay.metered.ca:80' },
     ];
+    let hasCustomTurn = false;
     const customJson = process.env.ICE_SERVERS_JSON?.trim();
     if (customJson) {
       try {
         const parsed = JSON.parse(customJson);
         if (Array.isArray(parsed)) {
           for (const entry of parsed) {
-            if (entry && entry.urls) iceServers.push(entry);
+            if (entry && entry.urls) {
+              iceServers.push(entry);
+              const u = Array.isArray(entry.urls) ? entry.urls.join(',') : String(entry.urls);
+              if (/^turns?:/i.test(u)) hasCustomTurn = true;
+            }
           }
         }
       } catch {
@@ -358,6 +366,7 @@ async function startServer() {
         .map((s) => s.trim())
         .filter(Boolean);
       if (urls.length > 0) {
+        hasCustomTurn = true;
         iceServers.push({
           urls: urls.length === 1 ? urls[0] : urls,
           ...(process.env.TURN_USERNAME ? { username: process.env.TURN_USERNAME } : {}),
@@ -384,7 +393,8 @@ async function startServer() {
           const cfJson = (await cfRes.json()) as {
             iceServers?: Array<{ urls: string | string[]; username?: string; credential?: string }>;
           };
-          if (Array.isArray(cfJson.iceServers)) {
+          if (Array.isArray(cfJson.iceServers) && cfJson.iceServers.length > 0) {
+            hasCustomTurn = true;
             iceServers.push(...cfJson.iceServers);
           }
         }
@@ -401,13 +411,42 @@ async function startServer() {
         );
         if (mRes.ok) {
           const mJson = (await mRes.json()) as Array<{ urls: string | string[]; username?: string; credential?: string }>;
-          if (Array.isArray(mJson)) {
+          if (Array.isArray(mJson) && mJson.length > 0) {
+            hasCustomTurn = true;
             iceServers.push(...mJson);
           }
         }
       } catch {
         // Ignore transient Metered TURN API errors
       }
+    }
+    // Always include OpenRelay multi-protocol TURN fallback (UDP + TCP 80/443 + TLS 443)
+    // so calls work reliably across 4G/5G CGNAT, symmetric NAT, and strict Wi-Fi firewalls
+    // even when no dedicated TURN env vars are configured.
+    if (!hasCustomTurn) {
+      iceServers.push(
+        {
+          urls: [
+            'turn:openrelay.metered.ca:80',
+            'turn:openrelay.metered.ca:80?transport=tcp',
+            'turn:openrelay.metered.ca:443',
+            'turn:openrelay.metered.ca:443?transport=tcp',
+            'turns:openrelay.metered.ca:443?transport=tcp',
+          ],
+          username: 'openrelayproject',
+          credential: 'openrelayproject',
+        },
+        {
+          urls: [
+            'turn:standard.relay.metered.ca:80',
+            'turn:standard.relay.metered.ca:80?transport=tcp',
+            'turn:standard.relay.metered.ca:443',
+            'turns:standard.relay.metered.ca:443?transport=tcp',
+          ],
+          username: 'e8dd65b92f6dde43c1071e80',
+          credential: 'uWdWNmkhvyqTEAcO',
+        }
+      );
     }
     res.json({ iceServers });
   });
@@ -1160,17 +1199,41 @@ async function startServer() {
 
         if (type === 'signal:send') {
           const targetId = String(msg.targetRendezvousId || '');
-          const targetConns = activePeers.get(targetId);
-          if (targetConns) {
-            for (const tc of targetConns) {
-              sendJson(tc.ws, {
-                type: 'signal:receive',
-                signalId: msg.signalId,
-                fromRendezvousId: currentConn?.rendezvousId,
-                signal: msg.signal,
-                callMeta: msg.callMeta,
-              });
+          const senderId = currentConn?.rendezvousId || String(msg.fromRendezvousId || '');
+          if (!targetId || !senderId) return;
+          const sigObj = (msg.signal || {}) as Record<string, unknown>;
+          const callEvent = typeof sigObj.callEvent === 'string' ? sigObj.callEvent : '';
+          const callId = typeof sigObj.callId === 'string' ? sigObj.callId : '';
+
+          // If caller cancels or hangs up, remove any buffered invite for that callId so callee never gets a ghost ring
+          if ((callEvent === 'hangup' || callEvent === 'decline') && callId) {
+            const q = offlineQueues.get(targetId);
+            if (q && q.length > 0) {
+              const filtered = q.filter(
+                (item) => !(item.packetType === 'signal:receive' && item.id.startsWith(`call-inv-${callId}`))
+              );
+              if (filtered.length === 0) offlineQueues.delete(targetId);
+              else offlineQueues.set(targetId, filtered);
             }
+          }
+
+          const outFrame: Record<string, unknown> = {
+            type: 'signal:receive',
+            signalId: msg.signalId,
+            fromRendezvousId: senderId,
+            signal: sigObj,
+            callMeta: msg.callMeta,
+            ts: Date.now(),
+          };
+
+          const targetConns = activePeers.get(targetId);
+          if (targetConns && targetConns.size > 0) {
+            for (const tc of targetConns) {
+              sendJson(tc.ws, outFrame);
+            }
+          } else if (callEvent === 'invite' && callId) {
+            // Buffer incoming call invite briefly (35s) in case callee is waking up or switching Wi-Fi <-> 5G
+            deliverOrQueue(targetId, senderId, `call-inv-${callId}`, 'signal:receive', outFrame, 35_000);
           }
           return;
         }

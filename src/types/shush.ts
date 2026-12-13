@@ -158,16 +158,45 @@ export interface CallRecord {
   timestamp: number;
 }
 
+export type CallLifecycleState =
+  | 'calling'
+  | 'ringing'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'ended';
+
+export type CallNetworkQuality = 'excellent' | 'good' | 'fair' | 'poor';
+
+export type CallEndReason =
+  | 'ended'
+  | 'declined'
+  | 'busy'
+  | 'no-answer'
+  | 'unavailable'
+  | 'failed';
+
 export interface ActiveCallSession {
+  callId: string;
   contactId: string;
+  peerRendezvousId: string;
   mode: 'voice' | 'video';
   direction: 'incoming' | 'outgoing';
-  state: 'ringing' | 'connecting' | 'connected';
+  state: CallLifecycleState;
   startedAt: number;
+  connectedAt?: number;
   isMuted: boolean;
   isSpeakerOn: boolean;
   isVideoEnabled: boolean;
+  isRemoteMuted?: boolean;
+  isRemoteVideoEnabled?: boolean;
+  facingMode?: 'user' | 'environment';
   voiceFirstFallback?: boolean;
+  audioOnlyFallback?: boolean;
+  networkQuality?: CallNetworkQuality;
+  reconnectAttempt?: number;
+  videoUpgradePending?: 'incoming' | 'outgoing' | null;
+  endReason?: CallEndReason;
   isPiP: boolean;
 }
 
