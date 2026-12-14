@@ -624,13 +624,36 @@ async function importDEK(rawDek: Uint8Array): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', copy, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
+export function generateLocalAutoUnlockSecret(): string {
+  const bytes = new Uint8Array(new ArrayBuffer(24));
+  crypto.getRandomValues(bytes);
+  return bytesToBase64(bytes);
+}
+
+export interface SaveVaultOptions {
+  lockEnabled?: boolean;
+  lockMode?: 'pin' | 'passphrase';
+  autoUnlockSecretB64?: string;
+  maxFailedAttempts?: number;
+  preserveDecoy?: boolean;
+}
+
 export async function saveEncryptedVault(
   pin: string,
   rawDek: Uint8Array,
   vaultData: VaultData,
   existingSaltB64?: string,
-  existingWrappedDek?: { ivB64: string; cipherB64: string }
+  existingWrappedDek?: { ivB64: string; cipherB64: string },
+  options?: SaveVaultOptions
 ): Promise<WrappedVaultStorage> {
+  const prev = loadWrappedVaultEnvelope();
+  const lockEnabled = options?.lockEnabled ?? vaultData.settings.appLockEnabled ?? false;
+  const lockMode = options?.lockMode ?? vaultData.settings.lockMode ?? 'pin';
+  const autoUnlockSecretB64 = !lockEnabled
+    ? (options?.autoUnlockSecretB64 || prev?.autoUnlockSecretB64 || pin)
+    : undefined;
+  const effectiveSecret = !lockEnabled ? (autoUnlockSecretB64 || pin) : pin;
+
   let saltB64 = existingSaltB64;
   let wrappedDekIvB64 = existingWrappedDek?.ivB64;
   let wrappedDekCipherB64 = existingWrappedDek?.cipherB64;
@@ -638,7 +661,7 @@ export async function saveEncryptedVault(
   if (!saltB64 || !wrappedDekIvB64 || !wrappedDekCipherB64) {
     const salt = new Uint8Array(new ArrayBuffer(16));
     crypto.getRandomValues(salt);
-    const kek = await deriveKEKFromPin(pin, salt);
+    const kek = await deriveKEKFromPin(effectiveSecret, salt);
     const wrapIv = new Uint8Array(new ArrayBuffer(12));
     crypto.getRandomValues(wrapIv);
     const dekCopy = new Uint8Array(new ArrayBuffer(rawDek.byteLength));
@@ -655,13 +678,26 @@ export async function saveEncryptedVault(
   const plainBytes = new TextEncoder().encode(JSON.stringify(vaultData));
   const payloadCipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: payloadIv }, dekKey, plainBytes);
 
+  const keepDecoy = options?.preserveDecoy !== false && Boolean(prev?.decoyPayloadCipherB64);
+
   const envelope: WrappedVaultStorage = {
     version: 2,
+    lockEnabled,
+    lockMode,
+    autoUnlockSecretB64,
     saltB64,
     wrappedDekIvB64,
     wrappedDekCipherB64,
     payloadIvB64: bytesToBase64(payloadIv),
     payloadCipherB64: bytesToBase64(new Uint8Array(payloadCipher)),
+    decoySaltB64: keepDecoy ? prev?.decoySaltB64 : undefined,
+    decoyWrappedDekIvB64: keepDecoy ? prev?.decoyWrappedDekIvB64 : undefined,
+    decoyWrappedDekCipherB64: keepDecoy ? prev?.decoyWrappedDekCipherB64 : undefined,
+    decoyPayloadIvB64: keepDecoy ? prev?.decoyPayloadIvB64 : undefined,
+    decoyPayloadCipherB64: keepDecoy ? prev?.decoyPayloadCipherB64 : undefined,
+    maxFailedAttempts: options?.maxFailedAttempts ?? vaultData.settings.maxFailedUnlockAttempts ?? prev?.maxFailedAttempts ?? 0,
+    failedAttempts: 0,
+    lockoutUntil: 0,
     fingerprintEnabled: vaultData.settings.fingerprintEnabled,
     biometricPreference: vaultData.settings.biometricPreference,
     webAuthnCredentialId: vaultData.settings.webAuthnCredentialId,
@@ -670,6 +706,80 @@ export async function saveEncryptedVault(
 
   localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(envelope));
   return envelope;
+}
+
+export async function saveDecoyVault(
+  decoyPin: string,
+  realVaultTemplate: VaultData
+): Promise<WrappedVaultStorage | null> {
+  const prev = loadWrappedVaultEnvelope();
+  if (!prev) return null;
+
+  const decoyVault: VaultData = {
+    identity: {
+      ...realVaultTemplate.identity,
+      hasBackedUp: true,
+    },
+    contacts: [],
+    blockedContacts: [],
+    contactRequests: [],
+    folders: [],
+    messages: {},
+    calls: [],
+    moments: [],
+    momentMemories: [],
+    customStickers: [],
+    installedStickerPacks: [],
+    recentEmojis: [],
+    scheduledMessages: [],
+    settings: {
+      ...realVaultTemplate.settings,
+      hasDecoyPin: false,
+    },
+  };
+
+  const decoyDek = await generateRandomDEK();
+  const salt = new Uint8Array(new ArrayBuffer(16));
+  crypto.getRandomValues(salt);
+  const kek = await deriveKEKFromPin(decoyPin, salt);
+  const wrapIv = new Uint8Array(new ArrayBuffer(12));
+  crypto.getRandomValues(wrapIv);
+  const wrappedDek = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: wrapIv }, kek, decoyDek);
+
+  const dekKey = await importDEK(decoyDek);
+  const payloadIv = new Uint8Array(new ArrayBuffer(12));
+  crypto.getRandomValues(payloadIv);
+  const plainBytes = new TextEncoder().encode(JSON.stringify(decoyVault));
+  const payloadCipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: payloadIv }, dekKey, plainBytes);
+  zeroizeBytes(decoyDek);
+
+  const next: WrappedVaultStorage = {
+    ...prev,
+    decoySaltB64: bytesToBase64(salt),
+    decoyWrappedDekIvB64: bytesToBase64(wrapIv),
+    decoyWrappedDekCipherB64: bytesToBase64(new Uint8Array(wrappedDek)),
+    decoyPayloadIvB64: bytesToBase64(payloadIv),
+    decoyPayloadCipherB64: bytesToBase64(new Uint8Array(payloadCipher)),
+    updatedAt: Date.now(),
+  };
+  localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(next));
+  return next;
+}
+
+export function clearDecoyVault(): WrappedVaultStorage | null {
+  const prev = loadWrappedVaultEnvelope();
+  if (!prev) return null;
+  const next: WrappedVaultStorage = {
+    ...prev,
+    decoySaltB64: undefined,
+    decoyWrappedDekIvB64: undefined,
+    decoyWrappedDekCipherB64: undefined,
+    decoyPayloadIvB64: undefined,
+    decoyPayloadCipherB64: undefined,
+    updatedAt: Date.now(),
+  };
+  localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(next));
+  return next;
 }
 
 export function loadWrappedVaultEnvelope(): WrappedVaultStorage | null {
@@ -682,29 +792,136 @@ export function loadWrappedVaultEnvelope(): WrappedVaultStorage | null {
   }
 }
 
+export function isEnvelopeLockRequired(envelope: WrappedVaultStorage | null): boolean {
+  if (!envelope) return false;
+  // Backwards compatibility: existing v2 envelopes without lockEnabled field default to locked unless autoUnlockSecretB64 is present
+  if (typeof envelope.lockEnabled === 'boolean') return envelope.lockEnabled;
+  return !envelope.autoUnlockSecretB64;
+}
+
+export function getVaultLockoutState(envelope?: WrappedVaultStorage | null): {
+  failedAttempts: number;
+  maxFailedAttempts: number;
+  lockoutRemainingSec: number;
+} {
+  const env = envelope ?? loadWrappedVaultEnvelope();
+  const failedAttempts = env?.failedAttempts || 0;
+  const maxFailedAttempts = env?.maxFailedAttempts || 0;
+  const lockoutUntil = env?.lockoutUntil || 0;
+  const remainingMs = Math.max(0, lockoutUntil - Date.now());
+  return {
+    failedAttempts,
+    maxFailedAttempts,
+    lockoutRemainingSec: Math.ceil(remainingMs / 1000),
+  };
+}
+
+export async function recordFailedUnlockAttempt(): Promise<{
+  failedAttempts: number;
+  maxFailedAttempts: number;
+  lockoutRemainingSec: number;
+  wiped: boolean;
+}> {
+  const prev = loadWrappedVaultEnvelope();
+  if (!prev) {
+    return { failedAttempts: 0, maxFailedAttempts: 0, lockoutRemainingSec: 0, wiped: false };
+  }
+  const failedAttempts = (prev.failedAttempts || 0) + 1;
+  const maxFailedAttempts = prev.maxFailedAttempts || 0;
+
+  if (maxFailedAttempts > 0 && failedAttempts >= maxFailedAttempts) {
+    await clearLocalVaultStorage();
+    return { failedAttempts, maxFailedAttempts, lockoutRemainingSec: 0, wiped: true };
+  }
+
+  let cooldownSec = 0;
+  if (failedAttempts >= 9) cooldownSec = 300;
+  else if (failedAttempts >= 7) cooldownSec = 60;
+  else if (failedAttempts >= 5) cooldownSec = 30;
+
+  const lockoutUntil = cooldownSec > 0 ? Date.now() + cooldownSec * 1000 : prev.lockoutUntil || 0;
+  const next: WrappedVaultStorage = {
+    ...prev,
+    failedAttempts,
+    lockoutUntil,
+  };
+  localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(next));
+  return {
+    failedAttempts,
+    maxFailedAttempts,
+    lockoutRemainingSec: cooldownSec,
+    wiped: false,
+  };
+}
+
+export function resetFailedUnlockAttempts() {
+  const prev = loadWrappedVaultEnvelope();
+  if (!prev) return;
+  if (!prev.failedAttempts && !prev.lockoutUntil) return;
+  const next: WrappedVaultStorage = {
+    ...prev,
+    failedAttempts: 0,
+    lockoutUntil: 0,
+  };
+  localStorage.setItem(VAULT_STORAGE_KEY, JSON.stringify(next));
+}
+
+export async function unlockVaultAutomatically(
+  envelope: WrappedVaultStorage
+): Promise<{ rawDek: Uint8Array<ArrayBuffer>; vaultData: VaultData; secret: string } | null> {
+  if (isEnvelopeLockRequired(envelope) || !envelope.autoUnlockSecretB64) return null;
+  const unlocked = await unlockEncryptedVault(envelope.autoUnlockSecretB64, envelope);
+  return { rawDek: unlocked.rawDek, vaultData: unlocked.vaultData, secret: envelope.autoUnlockSecretB64 };
+}
+
 export async function unlockEncryptedVault(
   pin: string,
   envelope: WrappedVaultStorage
-): Promise<{ rawDek: Uint8Array<ArrayBuffer>; vaultData: VaultData }> {
+): Promise<{ rawDek: Uint8Array<ArrayBuffer>; vaultData: VaultData; isDecoy?: boolean }> {
   const salt = base64ToBytes(envelope.saltB64);
   const kek = await deriveKEKFromPin(pin, salt);
   const wrapIv = base64ToBytes(envelope.wrappedDekIvB64);
   const wrappedDek = base64ToBytes(envelope.wrappedDekCipherB64);
 
-  let dekBuf: ArrayBuffer;
   try {
-    dekBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: wrapIv }, kek, wrappedDek);
+    const dekBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: wrapIv }, kek, wrappedDek);
+    const rawDek = new Uint8Array(dekBuf);
+    const dekKey = await importDEK(rawDek);
+    const payloadIv = base64ToBytes(envelope.payloadIvB64);
+    const payloadCipher = base64ToBytes(envelope.payloadCipherB64);
+    const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: payloadIv }, dekKey, payloadCipher);
+    const vaultData = JSON.parse(new TextDecoder().decode(plainBuf)) as VaultData;
+    resetFailedUnlockAttempts();
+    return { rawDek, vaultData, isDecoy: false };
   } catch {
+    // Check if entered secret matches configured Decoy / Duress Vault
+    if (
+      envelope.decoySaltB64 &&
+      envelope.decoyWrappedDekIvB64 &&
+      envelope.decoyWrappedDekCipherB64 &&
+      envelope.decoyPayloadIvB64 &&
+      envelope.decoyPayloadCipherB64
+    ) {
+      try {
+        const dSalt = base64ToBytes(envelope.decoySaltB64);
+        const dKek = await deriveKEKFromPin(pin, dSalt);
+        const dWrapIv = base64ToBytes(envelope.decoyWrappedDekIvB64);
+        const dWrappedDek = base64ToBytes(envelope.decoyWrappedDekCipherB64);
+        const dDekBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: dWrapIv }, dKek, dWrappedDek);
+        const rawDek = new Uint8Array(dDekBuf);
+        const dekKey = await importDEK(rawDek);
+        const dPayloadIv = base64ToBytes(envelope.decoyPayloadIvB64);
+        const dPayloadCipher = base64ToBytes(envelope.decoyPayloadCipherB64);
+        const dPlainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: dPayloadIv }, dekKey, dPayloadCipher);
+        const vaultData = JSON.parse(new TextDecoder().decode(dPlainBuf)) as VaultData;
+        resetFailedUnlockAttempts();
+        return { rawDek, vaultData, isDecoy: true };
+      } catch {
+        // Fall through to Wrong PIN
+      }
+    }
     throw new Error('Wrong PIN');
   }
-
-  const rawDek = new Uint8Array(dekBuf);
-  const dekKey = await importDEK(rawDek);
-  const payloadIv = base64ToBytes(envelope.payloadIvB64);
-  const payloadCipher = base64ToBytes(envelope.payloadCipherB64);
-  const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: payloadIv }, dekKey, payloadCipher);
-  const vaultData = JSON.parse(new TextDecoder().decode(plainBuf)) as VaultData;
-  return { rawDek, vaultData };
 }
 
 export function zeroizeBytes(buf: Uint8Array | null) {

@@ -747,7 +747,44 @@ async function startServer() {
   wss.on('connection', (ws: WebSocket) => {
     let currentConn: PeerConnection | null = null;
 
-    ws.on('message', (raw) => {
+    ws.on('message', (raw, isBinary) => {
+      // Fast-path zero-copy binary call:media relay frame (magic: 0x53 0x01)
+      if (isBinary) {
+        try {
+          const buf = Buffer.isBuffer(raw)
+            ? raw
+            : Array.isArray(raw)
+              ? Buffer.concat(raw)
+              : Buffer.from(raw as ArrayBuffer);
+          if (buf.length > 12 && buf[0] === 0x53 && buf[1] === 0x01 && currentConn?.rendezvousId) {
+            const targetLen = buf[2];
+            const callIdLen = buf[3];
+            const headerTailStart = 11 + targetLen;
+            if (targetLen > 0 && headerTailStart + callIdLen <= buf.length) {
+              const targetId = buf.subarray(11, headerTailStart).toString('utf8');
+              const senderBytes = Buffer.from(currentConn.rendezvousId, 'utf8');
+              const targetConns = activePeers.get(targetId);
+              if (targetConns && targetConns.size > 0 && senderBytes.length <= 255) {
+                const rest = buf.subarray(headerTailStart);
+                const out = Buffer.allocUnsafe(11 + senderBytes.length + rest.length);
+                buf.copy(out, 0, 0, 11);
+                out[2] = senderBytes.length;
+                senderBytes.copy(out, 11);
+                rest.copy(out, 11 + senderBytes.length);
+                for (const tc of targetConns) {
+                  if (tc.ws.readyState === WebSocket.OPEN && tc.ws.bufferedAmount < 512_000) {
+                    tc.ws.send(out, { binary: true });
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // Drop malformed binary frame
+        }
+        return;
+      }
+
       try {
         const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
         const type = String(msg.type || '');

@@ -12,7 +12,13 @@ import android.content.Intent;
 import android.content.IntentSender;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.drawable.Icon;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
@@ -24,6 +30,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -40,6 +47,7 @@ import androidx.annotation.NonNull;
 import androidx.biometric.BiometricManager;
 import androidx.biometric.BiometricPrompt;
 import androidx.core.app.ActivityCompat;
+import androidx.core.app.RemoteInput;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ContentInfoCompat;
@@ -79,6 +87,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -105,6 +114,8 @@ public class MainActivity extends BridgeActivity {
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
     private String pendingSharedText = "";
+    private volatile String pendingSharedPayloadJson = "";
+    private volatile String pendingNotificationActionJson = "";
     private volatile boolean currentlyOnline = true;
     private volatile boolean secureWindowFlag = false;
     private BiometricPrompt activeBiometricPrompt = null;
@@ -112,6 +123,20 @@ public class MainActivity extends BridgeActivity {
     private volatile String pendingDriveAuthRequestId = "";
     private volatile String pendingDriveAccountEmail = "";
     private volatile String pendingDriveScope = "https://www.googleapis.com/auth/drive.appdata";
+
+    private static final class NativeFileSaveSession {
+        final OutputStream outputStream;
+        final Uri mediaStoreUri;
+        final File legacyFile;
+
+        NativeFileSaveSession(OutputStream outputStream, Uri mediaStoreUri, File legacyFile) {
+            this.outputStream = outputStream;
+            this.mediaStoreUri = mediaStoreUri;
+            this.legacyFile = legacyFile;
+        }
+    }
+
+    private final ConcurrentHashMap<String, NativeFileSaveSession> activeNativeFileSaves = new ConcurrentHashMap<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -135,6 +160,7 @@ public class MainActivity extends BridgeActivity {
         }
 
         captureShareIntent(getIntent());
+        captureNotificationActionIntent(getIntent());
         configureWebView();
         registerBackNavigationHandler();
         registerNetworkMonitor();
@@ -147,6 +173,9 @@ public class MainActivity extends BridgeActivity {
         setIntent(intent);
         if (captureShareIntent(intent)) {
             dispatchPendingShareToWeb();
+        }
+        if (captureNotificationActionIntent(intent)) {
+            dispatchPendingNotificationActionToWeb();
         }
     }
 
@@ -895,25 +924,119 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    @SuppressWarnings("deprecation")
     private boolean captureShareIntent(Intent intent) {
         if (intent == null) return false;
         String action = intent.getAction();
         String type = intent.getType();
-        if (Intent.ACTION_SEND.equals(action) && type != null && type.startsWith("text/")) {
-            String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
-            String text = intent.getStringExtra(Intent.EXTRA_TEXT);
-            StringBuilder sb = new StringBuilder();
-            if (subject != null && !subject.trim().isEmpty()) sb.append(subject.trim());
-            if (text != null && !text.trim().isEmpty()) {
-                if (sb.length() > 0) sb.append("\n");
-                sb.append(text.trim());
-            }
-            if (sb.length() > 0) {
-                pendingSharedText = sb.toString();
-                return true;
+        if (Intent.ACTION_SEND.equals(action) && type != null) {
+            if (type.startsWith("text/")) {
+                String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+                String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+                StringBuilder sb = new StringBuilder();
+                if (subject != null && !subject.trim().isEmpty()) sb.append(subject.trim());
+                if (text != null && !text.trim().isEmpty()) {
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append(text.trim());
+                }
+                if (sb.length() > 0) {
+                    pendingSharedText = sb.toString();
+                    return true;
+                }
+            } else {
+                Uri streamUri = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                        ? intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class)
+                        : intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                if (streamUri != null) {
+                    readSharedMediaUriAsync(streamUri, type);
+                    return true;
+                }
             }
         }
         return false;
+    }
+
+    private void readSharedMediaUriAsync(Uri uri, String fallbackMime) {
+        mediaExecutor.execute(() -> {
+            try {
+                String mime = getContentResolver().getType(uri);
+                if (mime == null || mime.trim().isEmpty()) {
+                    mime = (fallbackMime != null && !fallbackMime.trim().isEmpty())
+                            ? fallbackMime
+                            : "application/octet-stream";
+                }
+                String fileName = "shared_file";
+                try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+                    if (cursor != null && cursor.moveToFirst()) {
+                        int nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        if (nameIdx >= 0) {
+                            String n = cursor.getString(nameIdx);
+                            if (n != null && !n.trim().isEmpty()) fileName = n.trim();
+                        }
+                    }
+                } catch (Exception ignored) {
+                    // Use fallback name
+                }
+
+                final int maxBytes = 12 * 1024 * 1024;
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                int total = 0;
+                try (InputStream is = getContentResolver().openInputStream(uri)) {
+                    if (is == null) return;
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        total += n;
+                        if (total > maxBytes) return;
+                        baos.write(buf, 0, n);
+                    }
+                }
+                String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                String dataUrl = "data:" + mime + ";base64," + b64;
+                JSONObject detail = new JSONObject();
+                detail.put("kind", "media");
+                detail.put("fileName", fileName);
+                detail.put("mimeType", mime);
+                detail.put("sizeBytes", total);
+                detail.put("dataUrl", dataUrl);
+                pendingSharedPayloadJson = detail.toString();
+                dispatchEventToWeb("shush:external-share-media", pendingSharedPayloadJson);
+            } catch (Exception ignored) {
+                // Ignore unreadable URI
+            }
+        });
+    }
+
+    private boolean captureNotificationActionIntent(Intent intent) {
+        if (intent == null) return false;
+        String notifAction = intent.getStringExtra(ShushKeepAliveService.EXTRA_NOTIF_ACTION);
+        String senderRid = intent.getStringExtra(ShushKeepAliveService.EXTRA_SENDER_RID);
+        if (notifAction == null || senderRid == null || senderRid.isEmpty()) return false;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("action", notifAction);
+            obj.put("senderRendezvousId", senderRid);
+            if ("quick-reply".equals(notifAction)) {
+                Bundle remoteInput = RemoteInput.getResultsFromIntent(intent);
+                if (remoteInput != null) {
+                    CharSequence reply = remoteInput.getCharSequence(ShushKeepAliveService.KEY_QUICK_REPLY);
+                    if (reply != null) {
+                        obj.put("replyText", reply.toString());
+                    }
+                }
+            }
+            pendingNotificationActionJson = obj.toString();
+            ShushKeepAliveService.clearAlertNotifications(this);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void dispatchPendingNotificationActionToWeb() {
+        String payload = pendingNotificationActionJson;
+        if (payload == null || payload.isEmpty()) return;
+        dispatchEventToWeb("shush:notification-action", payload);
     }
 
     private void dispatchPendingShareToWeb() {
@@ -1684,6 +1807,192 @@ public class MainActivity extends BridgeActivity {
                     }
                     return true;
                 }
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean beginNativeFileSave(String transferId, String fileName, String mimeType) {
+            if (transferId == null || transferId.trim().isEmpty()) return false;
+            abortNativeFileSave(transferId);
+            try {
+                String safeName = (fileName == null || fileName.trim().isEmpty())
+                        ? ("shush_" + System.currentTimeMillis())
+                        : fileName.trim().replaceAll("[\\\\/:*?\"<>|]", "_");
+                String safeMime = (mimeType == null || mimeType.trim().isEmpty())
+                        ? "application/octet-stream"
+                        : mimeType.trim();
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.Downloads.MIME_TYPE, safeMime);
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Shush");
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) return false;
+                    OutputStream out = getContentResolver().openOutputStream(uri, "w");
+                    if (out == null) {
+                        getContentResolver().delete(uri, null, null);
+                        return false;
+                    }
+                    activeNativeFileSaves.put(transferId, new NativeFileSaveSession(out, uri, null));
+                    return true;
+                } else {
+                    File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    File shushDir = new File(downloadsDir, "Shush");
+                    if (!shushDir.exists()) shushDir.mkdirs();
+                    File outFile = new File(shushDir, safeName);
+                    OutputStream fos = new FileOutputStream(outFile);
+                    activeNativeFileSaves.put(transferId, new NativeFileSaveSession(fos, null, outFile));
+                    return true;
+                }
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean appendNativeFileChunk(String transferId, String base64Chunk) {
+            if (transferId == null || base64Chunk == null) return false;
+            NativeFileSaveSession session = activeNativeFileSaves.get(transferId);
+            if (session == null) return false;
+            try {
+                byte[] chunkBytes = Base64.decode(base64Chunk, Base64.DEFAULT);
+                synchronized (session) {
+                    session.outputStream.write(chunkBytes);
+                }
+                return true;
+            } catch (Exception e) {
+                abortNativeFileSave(transferId);
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean finishNativeFileSave(String transferId) {
+            if (transferId == null) return false;
+            NativeFileSaveSession session = activeNativeFileSaves.remove(transferId);
+            if (session == null) return false;
+            try {
+                synchronized (session) {
+                    session.outputStream.flush();
+                    session.outputStream.close();
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && session.mediaStoreUri != null) {
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.Downloads.IS_PENDING, 0);
+                    getContentResolver().update(session.mediaStoreUri, done, null, null);
+                }
+                return true;
+            } catch (Exception e) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && session.mediaStoreUri != null) {
+                    try {
+                        getContentResolver().delete(session.mediaStoreUri, null, null);
+                    } catch (Exception ignored) {
+                    }
+                } else if (session.legacyFile != null && session.legacyFile.exists()) {
+                    session.legacyFile.delete();
+                }
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void abortNativeFileSave(String transferId) {
+            if (transferId == null) return;
+            NativeFileSaveSession session = activeNativeFileSaves.remove(transferId);
+            if (session == null) return;
+            try {
+                synchronized (session) {
+                    session.outputStream.close();
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && session.mediaStoreUri != null) {
+                    getContentResolver().delete(session.mediaStoreUri, null, null);
+                } else if (session.legacyFile != null && session.legacyFile.exists()) {
+                    session.legacyFile.delete();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        @JavascriptInterface
+        public void syncNotificationPrefs(String prefsJson) {
+            if (prefsJson == null) return;
+            SharedPreferences prefs = getSharedPreferences(
+                    ShushKeepAliveService.PREFS_NAME,
+                    Context.MODE_PRIVATE
+            );
+            prefs.edit().putString(ShushKeepAliveService.PREF_NOTIF_PREFS, prefsJson).apply();
+        }
+
+        @JavascriptInterface
+        public String consumePendingSharePayload() {
+            String out = pendingSharedPayloadJson;
+            pendingSharedPayloadJson = "";
+            return out != null ? out : "";
+        }
+
+        @JavascriptInterface
+        public String consumePendingNotificationAction() {
+            String out = pendingNotificationActionJson;
+            pendingNotificationActionJson = "";
+            return out != null ? out : "";
+        }
+
+        @JavascriptInterface
+        public boolean setAppIconDisguise(String disguiseId) {
+            try {
+                SharedPreferences prefs = getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit().putString("app_icon_disguise", disguiseId != null ? disguiseId : "shush").apply();
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean pinContactShortcut(
+                String contactId,
+                String displayName,
+                String handle,
+                String avatarDataUrl
+        ) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false;
+            try {
+                ShortcutManager sm = getSystemService(ShortcutManager.class);
+                if (sm == null || !sm.isRequestPinShortcutSupported()) return false;
+                Intent launch = new Intent(MainActivity.this, MainActivity.class);
+                launch.setAction(Intent.ACTION_VIEW);
+                launch.setData(Uri.parse("https://shush.app/?invite=" + URLEncoder.encode(handle, "UTF-8")));
+
+                Icon shortcutIcon = Icon.createWithResource(MainActivity.this, R.mipmap.ic_launcher);
+                if (avatarDataUrl != null && avatarDataUrl.contains(",")) {
+                    try {
+                        byte[] raw = Base64.decode(
+                                avatarDataUrl.substring(avatarDataUrl.indexOf(',') + 1),
+                                Base64.DEFAULT
+                        );
+                        Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+                        if (bmp != null) {
+                            shortcutIcon = Icon.createWithAdaptiveBitmap(bmp);
+                        }
+                    } catch (Exception ignored) {
+                        // Fall back to launcher icon
+                    }
+                }
+
+                ShortcutInfo info = new ShortcutInfo.Builder(MainActivity.this, "shush_contact_" + contactId)
+                        .setShortLabel(displayName != null && !displayName.isEmpty() ? displayName : "Shush Chat")
+                        .setLongLabel(displayName != null && !displayName.isEmpty() ? displayName : "Shush Chat")
+                        .setIcon(shortcutIcon)
+                        .setIntent(launch)
+                        .build();
+                return sm.requestPinShortcut(info, null);
             } catch (Exception e) {
                 return false;
             }

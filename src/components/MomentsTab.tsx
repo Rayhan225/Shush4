@@ -1,981 +1,873 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
-  X,
-  SwitchCamera,
-  Download,
-  Trash2,
-  Eye,
+  Camera,
+  Type,
   Clock,
-  Image as ImageIcon,
-  Check,
+  Eye,
+  Heart,
+  Trash2,
+  X,
+  Send,
+  BellOff,
+  Bell,
+  ChevronDown,
   ChevronUp,
+  History,
+  Pause,
+  Play,
+  Users,
+  Plus,
 } from 'lucide-react';
-import type { Contact, InstantMoment, MomentLifetime, UserIdentity } from '../types/shush';
+import type { Contact, InstantMoment, UserIdentity } from '../types/shush';
 import { getContactDisplayName } from '../data/seedData';
-import { Avatar } from './Avatar';
-import { ShushMomentsIcon, ShushSendIcon } from './ShushIcons';
-import { prepareLightAndHdImage, triggerDeviceDownload } from '../storage/mediaStore';
 import { hapticTick } from '../transport/transportClient';
-import { formatShortTime } from './ChatListTab';
 import { useBackHandler } from '../utils/backNavigation';
+import { MomentComposerOverlay, type ComposedMomentPayload } from './MomentComposerOverlay';
 
 interface MomentsTabProps {
   identity: UserIdentity;
   contacts: Contact[];
   moments: InstantMoment[];
-  batterySaver: boolean;
-  bandwidthSaver: boolean;
-  onPublishMoment: (imageDataUrl: string, caption: string, lifetime: MomentLifetime) => void;
+  momentMemories: InstantMoment[];
+  onPublishMoment: (payload: ComposedMomentPayload) => void;
   onMarkMomentSeen: (momentId: string) => void;
   onReactToMoment: (momentId: string, emoji: string) => void;
-  onReplyToMoment: (contactId: string, moment: InstantMoment, replyText: string) => void;
-  onDismissSeenMoment: (momentId: string) => void;
-  onDeleteOwnMoment: (momentId: string) => void;
+  onReplyToMoment: (moment: InstantMoment, replyText: string) => void;
+  onDeleteMoment: (momentId: string) => void;
+  onToggleMuteContactMoments: (contactId: string) => void;
+  onClearMemory: (momentId: string) => void;
   onNotify: (msg: string) => void;
 }
 
-const MOMENT_REACTIONS = ['❤️', '🔥', '😂', '😮', '👏', '✨'];
+const QUICK_REACTIONS = ['❤️', '🔥', '😂', '😮', '👏', '✨'];
 
-function formatTimeLeft(expiresAt: number): string {
-  const diffMs = Math.max(0, expiresAt - Date.now());
-  const hrs = Math.floor(diffMs / (60 * 60 * 1000));
-  const mins = Math.floor((diffMs % (60 * 60 * 1000)) / (60 * 1000));
-  if (hrs >= 1) return `${hrs}h left`;
-  if (mins >= 1) return `${mins}m left`;
-  return 'Ending soon';
+const FONT_CLASS_MAP: Record<string, string> = {
+  display: 'font-display font-bold',
+  serif: 'font-serif italic font-semibold',
+  mono: 'font-mono font-semibold tracking-tight',
+};
+
+function formatMomentAgo(ts: number, nowMs = Date.now()): string {
+  const diffMin = Math.max(0, Math.floor((nowMs - ts) / 60000));
+  if (diffMin < 1) return 'Just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const hrs = Math.floor(diffMin / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return new Date(ts).toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+interface StoryGroup {
+  ownerId: string;
+  ownerName: string;
+  ownerAvatarUrl?: string;
+  accentTone?: string;
+  initials: string;
+  items: InstantMoment[];
+  hasUnseen: boolean;
+  muted: boolean;
 }
 
 export const MomentsTab: React.FC<MomentsTabProps> = ({
   identity,
   contacts,
   moments,
-  batterySaver,
-  bandwidthSaver,
+  momentMemories,
   onPublishMoment,
   onMarkMomentSeen,
   onReactToMoment,
   onReplyToMoment,
-  onDismissSeenMoment,
-  onDeleteOwnMoment,
+  onDeleteMoment,
+  onToggleMuteContactMoments,
+  onClearMemory,
   onNotify,
 }) => {
-  const [cameraOpen, setCameraOpen] = useState(false);
-  const [cameraPausedIdle, setCameraPausedIdle] = useState(false);
-  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
-  const [cameraReady, setCameraReady] = useState(false);
-  const [cameraError, setCameraError] = useState('');
-  const [capturedImage, setCapturedImage] = useState<string | null>(null);
-  const [caption, setCaption] = useState('');
-  const [lifetime, setLifetime] = useState<MomentLifetime>('24h');
+  const [composerMode, setComposerMode] = useState<'camera' | 'video' | 'text' | null>(null);
+  const [showMutedSection, setShowMutedSection] = useState(false);
+  const [memoriesOpen, setMemoriesOpen] = useState(false);
 
-  const [viewingMomentId, setViewingMomentId] = useState<string | null>(null);
+  // Story Viewer State (auto-advances across moments & across contacts)
+  const [viewerPlaylist, setViewerPlaylist] = useState<StoryGroup[]>([]);
+  const [groupIdx, setGroupIdx] = useState(0);
+  const [itemIdx, setItemIdx] = useState(0);
+  const [viewerOpen, setViewerOpen] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [progress, setProgress] = useState(0); // 0..100
+  const [replyText, setReplyText] = useState('');
   const [viewersSheetOpen, setViewersSheetOpen] = useState(false);
-  const [replyDraft, setReplyDraft] = useState('');
-  const [burstEmoji, setBurstEmoji] = useState<string | null>(null);
 
-  // Pull-down to exit gesture state for Moment viewer and Camera overlay
-  const [viewerDragY, setViewerDragY] = useState(0);
-  const [cameraDragY, setCameraDragY] = useState(0);
-  const dragStartRef = useRef<{ y: number; x: number; time: number } | null>(null);
-
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const uploadInputRef = useRef<HTMLInputElement | null>(null);
-
+  const holdTimerRef = useRef<number | null>(null);
   const contactMap = useMemo(() => new Map(contacts.map((c) => [c.id, c])), [contacts]);
 
-  // Filter strictly to unexpired moments from self or ADDED contacts only
-  const activeMoments = useMemo(() => {
-    const now = Date.now();
-    return moments
-      .filter((m) => m.expiresAt > now && (m.ownerId === 'me' || contactMap.has(m.ownerId)))
-      .sort((a, b) => b.createdAt - a.createdAt);
-  }, [moments, contactMap]);
+  useBackHandler(viewersSheetOpen, 105, () => setViewersSheetOpen(false));
+  useBackHandler(viewerOpen, 100, () => {
+    setViewerOpen(false);
+    setViewersSheetOpen(false);
+    setReplyText('');
+  });
+  useBackHandler(memoriesOpen, 80, () => setMemoriesOpen(false));
 
-  const myMoments = useMemo(() => activeMoments.filter((m) => m.ownerId === 'me'), [activeMoments]);
-  const contactMoments = useMemo(() => activeMoments.filter((m) => m.ownerId !== 'me'), [activeMoments]);
-
-  // Always derive live moment from state so viewers/reactions update immediately while open
-  const viewingMoment = useMemo(
-    () => (viewingMomentId ? activeMoments.find((m) => m.id === viewingMomentId) || null : null),
-    [viewingMomentId, activeMoments]
-  );
-
-  const stopCameraTracks = useCallback(() => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-    setCameraReady(false);
+  const [liveNow, setLiveNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setLiveNow(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
   }, []);
 
-  // Strict Auto Camera Closing:
-  // 1) Immediately releases hardware when leaving app (visibilitychange/pagehide)
-  // 2) Immediately stops on capture, close, or tab switch/unmount
-  // 3) Auto-pauses after idle timeout (22s in battery saver, 40s normally) so camera never drains battery
-  useEffect(() => {
-    if (!cameraOpen || capturedImage || cameraPausedIdle) {
-      stopCameraTracks();
-      return;
+  const activeMoments = useMemo(
+    () => moments.filter((m) => m.expiresAt > liveNow),
+    [moments, liveNow]
+  );
+
+  const myMoments = useMemo(
+    () =>
+      activeMoments
+        .filter((m) => m.ownerId === 'me')
+        .sort((a, b) => a.createdAt - b.createdAt),
+    [activeMoments]
+  );
+
+  const { activeGroups, mutedGroups } = useMemo(() => {
+    const byOwner = new Map<string, InstantMoment[]>();
+    for (const m of activeMoments) {
+      if (m.ownerId === 'me') continue;
+      const list = byOwner.get(m.ownerId) || [];
+      list.push(m);
+      byOwner.set(m.ownerId, list);
     }
 
-    let cancelled = false;
-    const idleMs = batterySaver ? 22_000 : 40_000;
-    const idleTimer = setTimeout(() => {
-      if (!cancelled) {
-        stopCameraTracks();
-        setCameraPausedIdle(true);
-      }
-    }, idleMs);
+    const active: StoryGroup[] = [];
+    const muted: StoryGroup[] = [];
 
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden') {
-        stopCameraTracks();
-        setCameraPausedIdle(true);
-      }
-    };
-    const onPageHide = () => stopCameraTracks();
+    for (const [ownerId, items] of byOwner.entries()) {
+      items.sort((a, b) => a.createdAt - b.createdAt);
+      const c = contactMap.get(ownerId);
+      const group: StoryGroup = {
+        ownerId,
+        ownerName: c ? getContactDisplayName(c) : items[0]?.ownerName || 'Contact',
+        ownerAvatarUrl: c?.avatarUrl || items[0]?.ownerAvatarUrl,
+        accentTone: c?.accentTone,
+        initials: c?.initials || (items[0]?.ownerName || 'C').slice(0, 2).toUpperCase(),
+        items,
+        hasUnseen: items.some((x) => !x.seenByMe),
+        muted: Boolean(c?.momentsMuted),
+      };
+      if (group.muted) muted.push(group);
+      else active.push(group);
+    }
 
-    document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('pagehide', onPageHide);
-
-    const videoConstraints: MediaTrackConstraints = batterySaver
-      ? { facingMode, width: { ideal: 960 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 24 } }
-      : { facingMode, width: { ideal: 1280 }, height: { ideal: 960 } };
-
-    navigator.mediaDevices
-      ?.getUserMedia({ video: videoConstraints, audio: false })
-      .then((s) => {
-        if (cancelled) {
-          s.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        streamRef.current = s;
-        if (videoRef.current) {
-          videoRef.current.srcObject = s;
-          setCameraReady(true);
-          setCameraError('');
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setCameraError('Camera access unavailable. You can pick a photo from your phone instead.');
-        }
+    const sortGroups = (arr: StoryGroup[]) =>
+      arr.sort((a, b) => {
+        if (a.hasUnseen !== b.hasUnseen) return a.hasUnseen ? -1 : 1;
+        const aLatest = a.items[a.items.length - 1]?.createdAt || 0;
+        const bLatest = b.items[b.items.length - 1]?.createdAt || 0;
+        return bLatest - aLatest;
       });
 
-    return () => {
-      cancelled = true;
-      clearTimeout(idleTimer);
-      document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('pagehide', onPageHide);
-      stopCameraTracks();
-    };
-  }, [cameraOpen, facingMode, capturedImage, cameraPausedIdle, batterySaver, stopCameraTracks]);
+    return { activeGroups: sortGroups(active), mutedGroups: sortGroups(muted) };
+  }, [activeMoments, contactMap]);
 
-  const handleSnapPhoto = () => {
-    const video = videoRef.current;
-    if (!video || !video.videoWidth) return;
-    hapticTick(14);
-    const canvas = document.createElement('canvas');
-    const maxDim = bandwidthSaver ? 960 : 1280;
-    const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
-    canvas.width = Math.round(video.videoWidth * scale);
-    canvas.height = Math.round(video.videoHeight * scale);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    if (facingMode === 'user') {
-      ctx.translate(canvas.width, 0);
-      ctx.scale(-1, 1);
+  const activeGroup = viewerOpen ? viewerPlaylist[groupIdx] || null : null;
+  const activeMoment = activeGroup ? activeGroup.items[itemIdx] || null : null;
+
+  // Mark seen whenever a peer moment opens
+  useEffect(() => {
+    if (!viewerOpen || !activeMoment) return;
+    if (activeMoment.ownerId !== 'me' && !activeMoment.seenByMe) {
+      onMarkMomentSeen(activeMoment.id);
     }
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const snapped = canvas.toDataURL('image/jpeg', bandwidthSaver ? 0.74 : 0.84);
-    stopCameraTracks();
-    setCapturedImage(snapped);
-  };
+  }, [viewerOpen, activeMoment?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const handlePickPhotoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const prepared = await prepareLightAndHdImage(file, bandwidthSaver);
-      stopCameraTracks();
-      setCapturedImage(bandwidthSaver ? prepared.lightDataUrl : prepared.hdDataUrl);
-      setCameraOpen(true);
-    } catch {
-      onNotify('Could not load that photo.');
-    }
-    e.target.value = '';
-  };
-
-  const handlePostMoment = () => {
-    if (!capturedImage) return;
-    hapticTick(12);
-    onPublishMoment(capturedImage, caption.trim(), lifetime);
-    setCapturedImage(null);
-    setCaption('');
-    setLifetime('24h');
-    setCameraOpen(false);
-    setCameraPausedIdle(false);
-  };
-
-  const handleOpenMoment = (m: InstantMoment) => {
-    setViewingMomentId(m.id);
-    setViewersSheetOpen(false);
-    setReplyDraft('');
-    if (m.ownerId !== 'me' && !m.seenByMe) {
-      onMarkMomentSeen(m.id);
-    }
-  };
-
-  const handleCloseViewer = useCallback(() => {
-    if (viewingMoment && viewingMoment.ownerId !== 'me' && viewingMoment.lifetime === 'until-seen') {
-      onDismissSeenMoment(viewingMoment.id);
-    }
-    setViewingMomentId(null);
-    setViewersSheetOpen(false);
-    setViewerDragY(0);
-    setReplyDraft('');
-  }, [viewingMoment, onDismissSeenMoment]);
-
-  const handleCloseCamera = useCallback(() => {
-    stopCameraTracks();
-    setCapturedImage(null);
-    setCameraOpen(false);
-    setCameraPausedIdle(false);
-    setCameraDragY(0);
-  }, [stopCameraTracks]);
-
-  // Android back arrow/gesture goes strictly ONE state back at a time
-  useBackHandler(viewersSheetOpen, 95, () => setViewersSheetOpen(false));
-  useBackHandler(Boolean(viewingMoment), 90, handleCloseViewer);
-  useBackHandler(cameraOpen, 90, handleCloseCamera);
-
-  const handleViewerTouchStart = (e: React.TouchEvent) => {
-    if (viewersSheetOpen) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest('input, textarea, button')) return;
-    const t = e.touches[0];
-    if (!t) return;
-    dragStartRef.current = { y: t.clientY, x: t.clientX, time: Date.now() };
-  };
-
-  const handleViewerTouchMove = (e: React.TouchEvent) => {
-    const start = dragStartRef.current;
-    if (!start || viewersSheetOpen) return;
-    const t = e.touches[0];
-    if (!t) return;
-    const dy = t.clientY - start.y;
-    const dx = Math.abs(t.clientX - start.x);
-    if (dy > 8 && dy > dx * 1.15) {
-      setViewerDragY(Math.min(320, dy));
-    } else if (dy < -55 && viewingMoment?.ownerId === 'me' && Math.abs(dy) > dx * 1.2) {
-      dragStartRef.current = null;
-      setViewerDragY(0);
-      setViewersSheetOpen(true);
-    }
-  };
-
-  const handleViewerTouchEnd = () => {
-    const start = dragStartRef.current;
-    dragStartRef.current = null;
-    if (!start) return;
-    const dt = Math.max(1, Date.now() - start.time);
-    const velocity = viewerDragY / dt;
-    if (viewerDragY > 92 || (viewerDragY > 45 && velocity > 0.45)) {
-      hapticTick(8);
-      handleCloseViewer();
+  const advanceStory = (dir: 1 | -1) => {
+    if (!activeGroup) return;
+    if (dir === 1) {
+      if (itemIdx + 1 < activeGroup.items.length) {
+        setItemIdx((i) => i + 1);
+        setProgress(0);
+      } else if (groupIdx + 1 < viewerPlaylist.length) {
+        setGroupIdx((g) => g + 1);
+        setItemIdx(0);
+        setProgress(0);
+      } else {
+        setViewerOpen(false);
+        setReplyText('');
+      }
     } else {
-      setViewerDragY(0);
+      if (itemIdx > 0) {
+        setItemIdx((i) => i - 1);
+        setProgress(0);
+      } else if (groupIdx > 0) {
+        const prevGroup = viewerPlaylist[groupIdx - 1];
+        setGroupIdx((g) => g - 1);
+        setItemIdx(Math.max(0, prevGroup.items.length - 1));
+        setProgress(0);
+      } else {
+        setProgress(0);
+      }
     }
   };
 
-  const handleCameraTouchStart = (e: React.TouchEvent) => {
-    const target = e.target as HTMLElement | null;
-    if (target?.closest('input, textarea, button')) return;
-    const t = e.touches[0];
-    if (!t) return;
-    dragStartRef.current = { y: t.clientY, x: t.clientX, time: Date.now() };
-  };
-
-  const handleCameraTouchMove = (e: React.TouchEvent) => {
-    const start = dragStartRef.current;
-    if (!start) return;
-    const t = e.touches[0];
-    if (!t) return;
-    const dy = t.clientY - start.y;
-    const dx = Math.abs(t.clientX - start.x);
-    if (dy > 10 && dy > dx * 1.2) {
-      setCameraDragY(Math.min(320, dy));
+  // Auto-advance timer with progress bar (pauses while holding, typing reply, or viewing viewers)
+  useEffect(() => {
+    if (!viewerOpen || !activeMoment || isPaused || viewersSheetOpen || replyText.length > 0) {
+      return;
     }
+    const durationMs = activeMoment.mediaKind === 'video' ? 12000 : 5500;
+    const stepMs = 60;
+    const increment = (stepMs / durationMs) * 100;
+
+    const timer = window.setInterval(() => {
+      setProgress((prev) => {
+        if (prev + increment >= 100) {
+          window.clearInterval(timer);
+          setTimeout(() => advanceStory(1), 0);
+          return 100;
+        }
+        return prev + increment;
+      });
+    }, stepMs);
+
+    return () => window.clearInterval(timer);
+  }, [viewerOpen, activeMoment?.id, isPaused, viewersSheetOpen, replyText.length, groupIdx, itemIdx]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const openPlaylistAt = (playlist: StoryGroup[], startGroupIdx: number) => {
+    if (!playlist[startGroupIdx] || playlist[startGroupIdx].items.length === 0) return;
+    hapticTick(8);
+    const targetGroup = playlist[startGroupIdx];
+    const firstUnseen = targetGroup.items.findIndex((x) => !x.seenByMe);
+    setViewerPlaylist(playlist);
+    setGroupIdx(startGroupIdx);
+    setItemIdx(firstUnseen >= 0 ? firstUnseen : 0);
+    setProgress(0);
+    setIsPaused(false);
+    setReplyText('');
+    setViewersSheetOpen(false);
+    setViewerOpen(true);
   };
 
-  const handleCameraTouchEnd = () => {
-    const start = dragStartRef.current;
-    dragStartRef.current = null;
-    if (!start) return;
-    const dt = Math.max(1, Date.now() - start.time);
-    const velocity = cameraDragY / dt;
-    if (cameraDragY > 96 || (cameraDragY > 48 && velocity > 0.45)) {
-      hapticTick(8);
-      handleCloseCamera();
-    } else {
-      setCameraDragY(0);
+  const openMyStory = () => {
+    if (myMoments.length === 0) {
+      setComposerMode('camera');
+      return;
     }
-  };
-
-  const handleSendReaction = (emoji: string) => {
-    if (!viewingMoment || viewingMoment.ownerId === 'me') return;
-    hapticTick(10);
-    onReactToMoment(viewingMoment.id, emoji);
-    setBurstEmoji(emoji);
-    setTimeout(() => setBurstEmoji(null), 650);
-  };
-
-  const handleSendReply = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!viewingMoment || viewingMoment.ownerId === 'me') return;
-    const clean = replyDraft.trim();
-    if (!clean) return;
-    hapticTick(10);
-    onReplyToMoment(viewingMoment.ownerId, viewingMoment, clean);
-    setReplyDraft('');
-    onNotify(`Reply sent to ${viewingMoment.ownerName}.`);
-  };
-
-  // Build detailed viewer + reaction roster for uploader's own Moment
-  const viewerRows = useMemo(() => {
-    if (!viewingMoment || viewingMoment.ownerId !== 'me') return [];
-    const seenTimeMap = new Map<string, number>();
-    (viewingMoment.seenByEntries || []).forEach((e) => seenTimeMap.set(e.contactId, e.seenAt));
-    const reactionMap = new Map<string, string>();
-    (viewingMoment.reactions || []).forEach((r) => reactionMap.set(r.contactId, r.emoji));
-
-    const allIds = Array.from(
-      new Set([
-        ...viewingMoment.seenByIds,
-        ...(viewingMoment.seenByEntries || []).map((e) => e.contactId),
-        ...(viewingMoment.reactions || []).map((r) => r.contactId),
-      ])
+    openPlaylistAt(
+      [
+        {
+          ownerId: 'me',
+          ownerName: 'My Moments',
+          ownerAvatarUrl: identity.avatarDataUrl,
+          initials: identity.displayName.slice(0, 2).toUpperCase(),
+          items: myMoments,
+          hasUnseen: false,
+          muted: false,
+        },
+      ],
+      0
     );
-
-    return allIds
-      .map((cid) => {
-        const contact = contactMap.get(cid);
-        return {
-          contactId: cid,
-          contact,
-          seenAt: seenTimeMap.get(cid),
-          emoji: reactionMap.get(cid),
-        };
-      })
-      .filter((row) => Boolean(row.contact));
-  }, [viewingMoment, contactMap]);
+  };
 
   return (
-    <div className="flex flex-col h-full relative">
+    <div className="flex flex-col h-full bg-[var(--shush-bg)] text-[var(--shush-fg)] relative">
       {/* Header */}
-      <header className="shrink-0 min-h-[56px] px-4 pt-[calc(0.75rem+env(safe-area-inset-top))] pb-2.5 flex items-center justify-between bg-[var(--shush-bg)]/95 backdrop-blur-md border-b border-[var(--shush-border)] sticky top-0 z-20">
-        <span className="font-display text-xl font-bold tracking-tight">Moments</span>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => uploadInputRef.current?.click()}
-            aria-label="Pick photo"
-            className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--shush-muted)] hover:bg-white/5 active:scale-95 transition-all"
-          >
-            <ImageIcon className="w-5 h-5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setCapturedImage(null);
-              setCaption('');
-              setCameraPausedIdle(false);
-              setCameraOpen(true);
-            }}
-            className="h-10 px-3.5 rounded-xl shush-brand-gradient text-[var(--shush-accent-fg)] font-display font-semibold text-xs inline-flex items-center gap-1.5 active:scale-95 transition-transform shadow-sm"
-          >
-            <ShushMomentsIcon className="w-4 h-4" />
-            Snap
-          </button>
-        </div>
+      <header className="px-4 pt-[calc(0.75rem+env(safe-area-inset-top))] pb-2 flex items-center justify-between gap-2 shrink-0">
+        <h1 className="text-xl font-display font-bold tracking-tight">Moments</h1>
+        <button
+          type="button"
+          onClick={() => {
+            hapticTick(8);
+            setMemoriesOpen(true);
+          }}
+          aria-label="Private Memories Archive"
+          className="h-10 px-3.5 rounded-xl bg-[var(--shush-surface)] border border-[var(--shush-border)] text-xs font-semibold text-[var(--shush-muted)] hover:text-[var(--shush-fg)] flex items-center gap-1.5 active:scale-95 transition-transform tabular-nums"
+        >
+          <History className="w-4 h-4 text-[var(--shush-accent)]" />
+          <span>Memories{momentMemories.length > 0 ? ` (${momentMemories.length})` : ''}</span>
+        </button>
       </header>
 
-      <input
-        ref={uploadInputRef}
-        type="file"
-        accept="image/*"
-        onChange={handlePickPhotoFile}
-        className="hidden"
-      />
-
-      <div className="flex-1 overflow-y-auto no-scrollbar px-4 py-4 pb-24 space-y-6">
-        {/* Your Moments */}
-        <section>
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-xs font-semibold text-[var(--shush-muted)]">Your Moments</h2>
-            {myMoments.length > 0 && (
-              <span className="text-[11px] text-[var(--shush-muted)]">Only you can save yours</span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-3 overflow-x-auto no-scrollbar pb-1">
-            <button
-              type="button"
-              onClick={() => {
-                setCapturedImage(null);
-                setCaption('');
-                setCameraPausedIdle(false);
-                setCameraOpen(true);
-              }}
-              className="w-24 h-32 rounded-2xl border border-dashed border-[var(--shush-accent)]/50 bg-[var(--shush-accent-soft)] flex flex-col items-center justify-center gap-2 shrink-0 active:scale-95 transition-transform"
-            >
-              <div className="w-10 h-10 rounded-full shush-brand-gradient text-[var(--shush-accent-fg)] flex items-center justify-center shadow-sm">
-                <ShushMomentsIcon className="w-5 h-5" />
+      {/* Main Content */}
+      <div className="flex-1 overflow-y-auto no-scrollbar px-4 pt-2 pb-32 space-y-5">
+        {/* My Status Card (Clean single tap surface) */}
+        <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] overflow-hidden">
+          <button
+            type="button"
+            onClick={openMyStory}
+            className="w-full p-4 flex items-center gap-3.5 text-left active:bg-[var(--shush-elevated)]/60 transition-colors"
+          >
+            <div className="relative shrink-0">
+              <div
+                className={`w-14 h-14 rounded-full overflow-hidden flex items-center justify-center text-sm font-display font-bold bg-[var(--shush-elevated)] ${
+                  myMoments.length > 0
+                    ? 'ring-2 ring-[var(--shush-accent)] ring-offset-2 ring-offset-[var(--shush-surface)]'
+                    : ''
+                }`}
+              >
+                {identity.avatarDataUrl ? (
+                  <img src={identity.avatarDataUrl} alt={identity.displayName} className="w-full h-full object-cover" />
+                ) : (
+                  identity.displayName.slice(0, 2).toUpperCase()
+                )}
               </div>
-              <span className="text-xs font-semibold text-[var(--shush-accent)]">Share now</span>
-            </button>
-
-            {myMoments.map((m) => {
-              const rxCount = (m.reactions || []).length;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => handleOpenMoment(m)}
-                  className="relative w-24 h-32 rounded-2xl overflow-hidden bg-[var(--shush-surface)] shrink-0 active:scale-95 transition-transform text-left border border-[var(--shush-border)]"
-                >
-                  <img src={m.imageDataUrl} alt="Your moment" className="w-full h-full object-cover" />
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/20" />
-                  {rxCount > 0 && (
-                    <div className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-full bg-black/65 backdrop-blur-sm text-[10px] text-white">
-                      {m.reactions![m.reactions!.length - 1].emoji} {rxCount > 1 ? rxCount : ''}
-                    </div>
-                  )}
-                  <div className="absolute bottom-2 left-2 right-2 text-white">
-                    <div className="text-[10px] font-medium flex items-center gap-1">
-                      <Eye className="w-3 h-3 text-[var(--shush-accent)]" />
-                      <span>{m.seenByIds.length}</span>
-                    </div>
-                    <div className="text-[10px] opacity-80 font-mono">{formatTimeLeft(m.expiresAt)}</div>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+              {myMoments.length === 0 && (
+                <span className="absolute -bottom-0.5 -right-0.5 w-5 h-5 rounded-full shush-brand-gradient text-[var(--shush-accent-fg)] flex items-center justify-center border-2 border-[var(--shush-surface)]">
+                  <Plus className="w-3 h-3" />
+                </span>
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-display font-bold">My Moment</div>
+              <div className="text-xs text-[var(--shush-muted)] mt-0.5 truncate tabular-nums">
+                {myMoments.length > 0
+                  ? `${myMoments.length} active · ${myMoments.reduce((s, m) => s + m.seenByIds.length, 0)} views · Tap to view`
+                  : 'Tap to add a photo, 30s video, or text update'}
+              </div>
+            </div>
+          </button>
         </section>
 
-        {/* Added Contacts' Moments ONLY */}
+        {/* Recent Updates */}
         <section>
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-xs font-semibold text-[var(--shush-muted)]">From Your Circle</h2>
-            <span className="text-[11px] text-[var(--shush-muted)]">Added contacts only</span>
+          <div className="flex items-center justify-between mb-2.5 px-1">
+            <h2 className="text-xs font-semibold text-[var(--shush-muted)]">
+              Recent updates
+            </h2>
+            <span className="text-xs text-[var(--shush-muted)] tabular-nums">
+              {activeGroups.length} {activeGroups.length === 1 ? 'person' : 'people'}
+            </span>
           </div>
 
-          {contactMoments.length === 0 ? (
-            <div className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] p-7 text-center">
-              <div className="w-12 h-12 rounded-2xl bg-[var(--shush-elevated)] text-[var(--shush-muted)] flex items-center justify-center mx-auto mb-3">
-                <ShushMomentsIcon className="w-5 h-5" />
-              </div>
-              <p className="text-sm font-semibold mb-1">No new moments yet</p>
-              <p className="text-xs text-[var(--shush-muted)] leading-relaxed">
-                Instant photos from your contacts stay up for 24 hours or until seen. React or reply right from any photo.
+          {activeGroups.length === 0 ? (
+            <div className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] p-8 text-center">
+              <p className="text-sm font-display font-semibold">No circle updates right now</p>
+              <p className="text-xs text-[var(--shush-muted)] mt-1 max-w-[230px] mx-auto leading-relaxed">
+                Moments from your contacts are end-to-end encrypted and disappear automatically.
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-3">
-              {contactMoments.map((m) => {
-                const owner = contactMap.get(m.ownerId);
+            <div className="space-y-2">
+              {activeGroups.map((group, idx) => {
+                const latest = group.items[group.items.length - 1];
                 return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => handleOpenMoment(m)}
-                    onContextMenu={(e) => e.preventDefault()}
-                    className={`relative aspect-[3/4] rounded-2xl overflow-hidden bg-[var(--shush-surface)] text-left select-none active:scale-[0.98] transition-transform ${
-                      !m.seenByMe
-                        ? 'ring-2 ring-[var(--shush-accent)] ring-offset-2 ring-offset-[var(--shush-bg)]'
-                        : 'border border-[var(--shush-border)]'
-                    }`}
+                  <div
+                    key={group.ownerId}
+                    className="flex items-center gap-3 p-3 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)]"
                   >
-                    <img
-                      src={m.imageDataUrl}
-                      alt={`${m.ownerName}'s moment`}
-                      draggable={false}
-                      className={`w-full h-full object-cover pointer-events-none ${m.seenByMe ? 'opacity-85' : ''}`}
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-black/30" />
-
-                    <div className="absolute top-2.5 left-2.5 flex items-center gap-2">
-                      <Avatar
-                        name={owner?.displayName || m.ownerName}
-                        initials={owner?.initials || m.ownerName.slice(0, 2).toUpperCase()}
-                        avatarUrl={owner?.avatarUrl || m.ownerAvatarUrl}
-                        accentTone={owner?.accentTone}
-                        size="xs"
-                      />
-                    </div>
-
-                    {m.myReaction && (
-                      <div className="absolute top-2.5 right-2.5 w-7 h-7 rounded-full bg-black/55 backdrop-blur-sm flex items-center justify-center text-sm">
-                        {m.myReaction}
-                      </div>
-                    )}
-
-                    <div className="absolute bottom-2.5 left-2.5 right-2.5 text-white">
-                      <div className="text-xs font-semibold truncate">{owner ? getContactDisplayName(owner) : m.ownerName}</div>
-                      <div className="text-[10px] text-white/75 flex items-center gap-1 mt-0.5">
-                        {m.seenByMe ? (
-                          <>
-                            <Check className="w-3 h-3 text-[var(--shush-secondary)]" />
-                            <span>Seen</span>
-                          </>
+                    <button
+                      type="button"
+                      onClick={() => openPlaylistAt(activeGroups, idx)}
+                      className="flex items-center gap-3 flex-1 min-w-0 text-left"
+                    >
+                      <div
+                        className={`w-12 h-12 rounded-full overflow-hidden flex items-center justify-center text-xs font-bold shrink-0 ${
+                          group.accentTone || 'bg-[var(--shush-elevated)]'
+                        } ${
+                          group.hasUnseen
+                            ? 'ring-2 ring-[var(--shush-accent)] ring-offset-2 ring-offset-[var(--shush-surface)]'
+                            : 'ring-2 ring-[var(--shush-border)] ring-offset-2 ring-offset-[var(--shush-surface)]'
+                        }`}
+                      >
+                        {group.ownerAvatarUrl ? (
+                          <img src={group.ownerAvatarUrl} alt={group.ownerName} className="w-full h-full object-cover" />
                         ) : (
-                          <>
-                            <Clock className="w-3 h-3" />
-                            <span>{m.lifetime === 'until-seen' ? 'View once' : formatTimeLeft(m.expiresAt)}</span>
-                          </>
+                          group.initials
                         )}
                       </div>
-                    </div>
-                  </button>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-display font-semibold truncate">{group.ownerName}</div>
+                        <div className="text-xs text-[var(--shush-muted)] mt-0.5 flex items-center gap-1.5 tabular-nums">
+                          <Clock className="w-3 h-3 shrink-0" />
+                          <span>{formatMomentAgo(latest.createdAt, liveNow)}</span>
+                          <span>·</span>
+                          <span>
+                            {group.items.length} {group.items.length === 1 ? 'update' : 'updates'}
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        hapticTick(8);
+                        onToggleMuteContactMoments(group.ownerId);
+                      }}
+                      aria-label={`Mute ${group.ownerName}'s moments`}
+                      title="Mute updates"
+                      className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--shush-muted)] hover:text-[var(--shush-fg)]"
+                    >
+                      <BellOff className="w-4 h-4" />
+                    </button>
+                  </div>
                 );
               })}
             </div>
           )}
         </section>
+
+        {/* Collapsed Muted Updates Section */}
+        {mutedGroups.length > 0 && (
+          <section>
+            <button
+              type="button"
+              onClick={() => setShowMutedSection((v) => !v)}
+              className="w-full flex items-center justify-between px-1 py-2 text-xs font-semibold text-[var(--shush-muted)] tabular-nums"
+            >
+              <span>Muted updates ({mutedGroups.length})</span>
+              {showMutedSection ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </button>
+
+            {showMutedSection && (
+              <div className="space-y-2 mt-1 opacity-80">
+                {mutedGroups.map((group, idx) => (
+                  <div
+                    key={group.ownerId}
+                    className="flex items-center gap-3 p-3 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => openPlaylistAt(mutedGroups, idx)}
+                      className="flex items-center gap-3 flex-1 min-w-0 text-left"
+                    >
+                      <div
+                        className={`w-11 h-11 rounded-full overflow-hidden flex items-center justify-center text-xs font-bold shrink-0 ${
+                          group.accentTone || 'bg-[var(--shush-elevated)]'
+                        }`}
+                      >
+                        {group.ownerAvatarUrl ? (
+                          <img src={group.ownerAvatarUrl} alt="" className="w-full h-full object-cover" />
+                        ) : (
+                          group.initials
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold truncate">{group.ownerName}</div>
+                        <div className="text-xs text-[var(--shush-muted)]">
+                          {group.items.length} muted update{group.items.length === 1 ? '' : 's'}
+                        </div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        hapticTick(8);
+                        onToggleMuteContactMoments(group.ownerId);
+                      }}
+                      className="h-9 px-3 rounded-xl bg-[var(--shush-elevated)] text-xs font-semibold flex items-center gap-1"
+                    >
+                      <Bell className="w-3.5 h-3.5" />
+                      Unmute
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
       </div>
 
-      {/* Instant Camera Capture Overlay (Auto-Closing Hardware Guard) */}
+      {/* Thumb-Zone Dual FAB Stack (Text Moment + Camera/Video Moment) */}
+      <div className="absolute right-4 bottom-4 z-20 flex flex-col items-center gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            hapticTick(8);
+            setComposerMode('text');
+          }}
+          aria-label="Create text moment"
+          className="w-11 h-11 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)] text-[var(--shush-fg)] shadow-lg flex items-center justify-center active:scale-95 transition-transform"
+        >
+          <Type className="w-5 h-5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            hapticTick(10);
+            setComposerMode('camera');
+          }}
+          aria-label="Capture photo or video moment"
+          className="w-14 h-14 rounded-2xl shush-brand-gradient text-[var(--shush-accent-fg)] shush-brand-shadow flex items-center justify-center active:scale-95 transition-transform"
+        >
+          <Camera className="w-6 h-6" />
+        </button>
+      </div>
+
+      {/* Fullscreen Story Composer */}
+      {composerMode && (
+        <MomentComposerOverlay
+          contacts={contacts}
+          initialMode={composerMode}
+          onPublish={(payload) => {
+            onPublishMoment(payload);
+            setComposerMode(null);
+          }}
+          onClose={() => setComposerMode(null)}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Fullscreen Story Viewer (Progress Bars, Tap Left/Right, Hold-to-Pause, Auto-Advance Across Contacts) */}
       <AnimatePresence>
-        {cameraOpen && (
+        {viewerOpen && activeGroup && activeMoment && (
           <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 20 }}
-            onTouchStart={handleCameraTouchStart}
-            onTouchMove={handleCameraTouchMove}
-            onTouchEnd={handleCameraTouchEnd}
-            style={
-              cameraDragY > 0
-                ? {
-                    transform: `translateY(${cameraDragY}px) scale(${Math.max(0.88, 1 - cameraDragY / 1400)})`,
-                    opacity: Math.max(0.35, 1 - cameraDragY / 420),
-                    borderRadius: `${Math.min(28, cameraDragY / 4)}px`,
-                  }
-                : undefined
-            }
-            className="absolute inset-0 z-50 bg-black text-white flex flex-col justify-between transition-transform duration-75 overflow-hidden"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black text-white flex flex-col select-none"
           >
-            <div className="px-4 pt-[calc(0.85rem+env(safe-area-inset-top))] pb-3 flex items-center justify-between z-10">
-              <button
-                type="button"
-                onClick={handleCloseCamera}
-                className="w-11 h-11 rounded-full bg-white/15 backdrop-blur-md flex items-center justify-center"
-                aria-label="Close camera"
-              >
-                <X className="w-5 h-5" />
-              </button>
-
-              {!capturedImage && !cameraPausedIdle && (
-                <button
-                  type="button"
-                  onClick={() => setFacingMode((f) => (f === 'environment' ? 'user' : 'environment'))}
-                  className="w-11 h-11 rounded-full bg-white/15 backdrop-blur-md flex items-center justify-center"
-                  aria-label="Flip camera"
-                >
-                  <SwitchCamera className="w-5 h-5" />
-                </button>
-              )}
-            </div>
-
-            {capturedImage ? (
-              <>
-                <div className="flex-1 flex items-center justify-center overflow-hidden px-2">
-                  <img
-                    src={capturedImage}
-                    alt="Preview"
-                    className="max-w-full max-h-full rounded-2xl object-contain"
-                  />
-                </div>
-                <div className="px-4 pt-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] space-y-3 bg-gradient-to-t from-black via-black/90 to-transparent">
-                  <input
-                    type="text"
-                    value={caption}
-                    onChange={(e) => setCaption(e.target.value)}
-                    placeholder="Add a short note..."
-                    maxLength={120}
-                    className="w-full h-11 px-4 rounded-xl bg-white/12 border border-white/15 text-sm text-white placeholder:text-white/55 focus:outline-none focus:border-[var(--shush-accent)]"
-                  />
-
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="inline-flex p-0.5 rounded-xl bg-white/12">
-                      <button
-                        type="button"
-                        onClick={() => setLifetime('24h')}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${
-                          lifetime === '24h' ? 'shush-brand-gradient text-[var(--shush-accent-fg)]' : 'text-white/75'
-                        }`}
-                      >
-                        24 hours
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setLifetime('until-seen')}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${
-                          lifetime === 'until-seen' ? 'shush-brand-gradient text-[var(--shush-accent-fg)]' : 'text-white/75'
-                        }`}
-                      >
-                        Until seen
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={handlePostMoment}
-                      className="h-11 px-5 rounded-xl shush-brand-gradient text-[var(--shush-accent-fg)] font-display font-semibold text-sm inline-flex items-center gap-2 active:scale-95 transition-transform"
-                    >
-                      <ShushSendIcon className="w-4 h-4" />
-                      Share
-                    </button>
+            {/* Top Progress Segments + Header */}
+            <div className="absolute top-0 inset-x-0 z-30 px-3 pt-[calc(0.65rem+env(safe-area-inset-top))] pb-3 bg-gradient-to-b from-black/80 to-transparent">
+              <div className="flex items-center gap-1 mb-3">
+                {activeGroup.items.map((item, idx) => (
+                  <div key={item.id} className="h-1 flex-1 rounded-full bg-white/25 overflow-hidden">
+                    <div
+                      style={{
+                        width:
+                          idx < itemIdx ? '100%' : idx === itemIdx ? `${Math.min(100, progress)}%` : '0%',
+                      }}
+                      className="h-full bg-white transition-[width] duration-75 linear"
+                    />
                   </div>
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="flex-1 relative flex items-center justify-center overflow-hidden">
-                  <video
-                    ref={videoRef}
-                    autoPlay
-                    playsInline
-                    muted
-                    className={`w-full h-full object-cover ${facingMode === 'user' ? 'scale-x-[-1]' : ''} ${
-                      cameraReady ? 'opacity-100' : 'opacity-0'
-                    }`}
-                  />
-                  {(!cameraReady || cameraPausedIdle) && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center px-8 text-center">
-                      <ShushMomentsIcon className="w-9 h-9 text-white/55 mb-3" />
-                      <p className="text-sm text-white/80 mb-4">
-                        {cameraPausedIdle
-                          ? 'Camera closed automatically to save battery.'
-                          : cameraError || 'Opening camera...'}
-                      </p>
-                      <div className="flex items-center gap-2.5">
-                        {cameraPausedIdle && (
-                          <button
-                            type="button"
-                            onClick={() => setCameraPausedIdle(false)}
-                            className="h-10 px-4 rounded-xl shush-brand-gradient text-[var(--shush-accent-fg)] text-xs font-semibold"
-                          >
-                            Resume Camera
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => uploadInputRef.current?.click()}
-                          className="h-10 px-4 rounded-xl bg-white/15 text-xs font-semibold"
-                        >
-                          Choose Photo
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div className="px-6 pt-5 pb-[calc(1.75rem+env(safe-area-inset-bottom))] flex items-center justify-around bg-black">
-                  <button
-                    type="button"
-                    onClick={() => uploadInputRef.current?.click()}
-                    className="w-11 h-11 rounded-full bg-white/15 flex items-center justify-center"
-                    aria-label="Pick from gallery"
-                  >
-                    <ImageIcon className="w-5 h-5" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleSnapPhoto}
-                    disabled={!cameraReady}
-                    aria-label="Take picture"
-                    className="w-18 h-18 rounded-full border-4 border-white flex items-center justify-center active:scale-90 transition-transform disabled:opacity-40"
-                  >
-                    <div className="w-14 h-14 rounded-full bg-white" />
-                  </button>
-
-                  <div className="w-11 h-11" />
-                </div>
-              </>
-            )}
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Full-Screen Moment Viewer (Viewers List + Reactions + Direct Replies + Uploader-Only Save) */}
-      <AnimatePresence>
-        {viewingMoment && (
-          <motion.div
-            initial={{ opacity: 0, y: 24 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 36 }}
-            transition={{ duration: 0.18 }}
-            onContextMenu={(e) => e.preventDefault()}
-            onTouchStart={handleViewerTouchStart}
-            onTouchMove={handleViewerTouchMove}
-            onTouchEnd={handleViewerTouchEnd}
-            style={
-              viewerDragY > 0
-                ? {
-                    transform: `translateY(${viewerDragY}px) scale(${Math.max(0.88, 1 - viewerDragY / 1400)})`,
-                    opacity: Math.max(0.32, 1 - viewerDragY / 420),
-                    borderRadius: `${Math.min(28, viewerDragY / 4)}px`,
-                  }
-                : undefined
-            }
-            className="absolute inset-0 z-50 bg-black text-white flex flex-col justify-between select-none transition-transform duration-75 overflow-hidden"
-          >
-            {/* Pull-down visual indicator */}
-            <div className="absolute top-[calc(0.35rem+env(safe-area-inset-top))] left-1/2 -translate-x-1/2 w-10 h-1 rounded-full bg-white/30 z-20 pointer-events-none" />
-            {/* Header */}
-            <div className="px-4 pt-[calc(0.85rem+env(safe-area-inset-top))] pb-3 flex items-center justify-between gap-3 z-10 bg-gradient-to-b from-black/80 to-transparent">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Avatar
-                  name={viewingMoment.ownerId === 'me' ? identity.displayName : viewingMoment.ownerName}
-                  initials={
-                    (viewingMoment.ownerId === 'me' ? identity.displayName : viewingMoment.ownerName)
-                      .slice(0, 2)
-                      .toUpperCase()
-                  }
-                  avatarUrl={
-                    viewingMoment.ownerId === 'me'
-                      ? identity.avatarDataUrl
-                      : contactMap.get(viewingMoment.ownerId)?.avatarUrl
-                  }
-                  size="xs"
-                />
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold truncate">
-                    {viewingMoment.ownerId === 'me' ? 'You' : viewingMoment.ownerName}
-                  </div>
-                  <div className="text-[11px] text-white/70">
-                    {viewingMoment.lifetime === 'until-seen'
-                      ? 'Disappears after viewing'
-                      : formatTimeLeft(viewingMoment.expiresAt)}
-                  </div>
-                </div>
+                ))}
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
-                {/* STRICTLY ONLY THE UPLOADER CAN SAVE OR DELETE */}
-                {viewingMoment.ownerId === 'me' && (
-                  <>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className={`w-9 h-9 rounded-full overflow-hidden flex items-center justify-center text-xs font-bold shrink-0 ${
+                      activeGroup.accentTone || 'bg-white/15'
+                    }`}
+                  >
+                    {activeGroup.ownerAvatarUrl ? (
+                      <img src={activeGroup.ownerAvatarUrl} alt="" className="w-full h-full object-cover" />
+                    ) : (
+                      activeGroup.initials
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold truncate">{activeGroup.ownerName}</div>
+                    <div className="text-[11px] text-white/75 flex items-center gap-1.5">
+                      <span>{formatMomentAgo(activeMoment.createdAt, liveNow)}</span>
+                      {activeMoment.audience && activeMoment.audience !== 'all' && (
+                        <>
+                          <span>·</span>
+                          <span className="inline-flex items-center gap-0.5 text-[var(--shush-accent)]">
+                            <Users className="w-3 h-3" />
+                            {activeMoment.audience === 'only' ? 'Close Friends' : 'Custom'}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setIsPaused((p) => !p)}
+                    aria-label={isPaused ? 'Resume story' : 'Pause story'}
+                    className="w-9 h-9 rounded-full bg-black/40 flex items-center justify-center"
+                  >
+                    {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                  </button>
+                  {activeMoment.ownerId === 'me' && (
                     <button
                       type="button"
                       onClick={() => {
-                        triggerDeviceDownload(
-                          viewingMoment.imageDataUrl,
-                          `shush-moment-${viewingMoment.createdAt}.jpg`
-                        );
-                        onNotify('Saved to your device.');
-                      }}
-                      aria-label="Save your photo"
-                      className="h-9 px-3 rounded-full bg-white/15 backdrop-blur-md text-xs font-semibold inline-flex items-center gap-1.5"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Save
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onDeleteOwnMoment(viewingMoment.id);
-                        setViewingMomentId(null);
+                        hapticTick(12);
+                        onDeleteMoment(activeMoment.id);
+                        setViewerOpen(false);
                       }}
                       aria-label="Delete moment"
-                      className="w-9 h-9 rounded-full bg-red-500/25 text-red-300 flex items-center justify-center"
+                      className="w-9 h-9 rounded-full bg-black/40 text-red-400 flex items-center justify-center"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
-                  </>
-                )}
-                <button
-                  type="button"
-                  onClick={handleCloseViewer}
-                  aria-label="Close"
-                  className="w-9 h-9 rounded-full bg-white/15 flex items-center justify-center"
-                >
-                  <X className="w-5 h-5" />
-                </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setViewerOpen(false)}
+                    aria-label="Close viewer"
+                    className="w-9 h-9 rounded-full bg-black/40 flex items-center justify-center"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
               </div>
             </div>
 
-            {/* Protected Image Stage */}
-            <div className="flex-1 relative flex items-center justify-center overflow-hidden px-2">
-              <img
-                src={viewingMoment.imageDataUrl}
-                alt="Moment"
-                draggable={false}
-                onContextMenu={(e) => e.preventDefault()}
-                className="max-w-full max-h-full object-contain rounded-xl pointer-events-none"
-              />
-              <AnimatePresence>
-                {burstEmoji && (
-                  <motion.div
-                    initial={{ scale: 0.4, opacity: 0, y: 24 }}
-                    animate={{ scale: 1.5, opacity: 1, y: -24 }}
-                    exit={{ scale: 2, opacity: 0, y: -70 }}
-                    transition={{ duration: 0.55 }}
-                    className="absolute text-5xl pointer-events-none"
+            {/* Story Media + Tap Left/Right + Hold-to-Pause Surface */}
+            <div
+              className="flex-1 relative flex items-center justify-center overflow-hidden"
+              onPointerDown={() => {
+                holdTimerRef.current = window.setTimeout(() => setIsPaused(true), 180);
+              }}
+              onPointerUp={(e) => {
+                if (holdTimerRef.current !== null) {
+                  window.clearTimeout(holdTimerRef.current);
+                  holdTimerRef.current = null;
+                }
+                if (isPaused) {
+                  setIsPaused(false);
+                  return;
+                }
+                const rect = e.currentTarget.getBoundingClientRect();
+                const ratio = (e.clientX - rect.left) / rect.width;
+                if (ratio < 0.34) advanceStory(-1);
+                else advanceStory(1);
+              }}
+              onPointerLeave={() => {
+                if (holdTimerRef.current !== null) {
+                  window.clearTimeout(holdTimerRef.current);
+                  holdTimerRef.current = null;
+                }
+                setIsPaused(false);
+              }}
+            >
+              {activeMoment.mediaKind === 'text' ? (
+                <div
+                  style={{
+                    background:
+                      activeMoment.textBg ||
+                      'linear-gradient(135deg, #0f172a 0%, #1e3a8a 55%, #0ea5e9 100%)',
+                  }}
+                  className="w-full h-full flex items-center justify-center px-8 text-center"
+                >
+                  <p
+                    className={`text-2xl sm:text-3xl leading-snug break-words ${
+                      FONT_CLASS_MAP[activeMoment.textFont || 'display'] || 'font-display font-bold'
+                    }`}
                   >
-                    {burstEmoji}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-
-            {/* Footer: Uploader Viewers Drawer OR Contact Reaction + Direct Reply Bar */}
-            <div className="px-4 pt-3 pb-[calc(1.25rem+env(safe-area-inset-bottom))] bg-gradient-to-t from-black/92 via-black/75 to-transparent space-y-3">
-              {viewingMoment.caption && (
-                <p className="text-sm text-white text-center leading-relaxed">{viewingMoment.caption}</p>
+                    {activeMoment.textContent || activeMoment.caption}
+                  </p>
+                </div>
+              ) : activeMoment.mediaKind === 'video' && activeMoment.videoDataUrl ? (
+                <video
+                  key={activeMoment.id}
+                  src={activeMoment.videoDataUrl}
+                  autoPlay
+                  loop
+                  playsInline
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <img
+                  src={activeMoment.imageDataUrl}
+                  alt={activeMoment.caption || 'Moment'}
+                  className="w-full h-full object-contain"
+                />
               )}
 
-              {viewingMoment.ownerId === 'me' ? (
-                <div className="flex justify-center">
-                  <button
-                    type="button"
-                    onClick={() => setViewersSheetOpen(true)}
-                    className="h-10 px-4 rounded-full bg-white/15 backdrop-blur-md border border-white/15 text-xs font-semibold inline-flex items-center gap-2 active:scale-95 transition-transform"
-                  >
-                    <Eye className="w-4 h-4 text-[var(--shush-accent)]" />
-                    <span>
-                      {viewerRows.length === 0
-                        ? 'Not seen yet'
-                        : `Seen by ${viewerRows.length} contact${viewerRows.length === 1 ? '' : 's'}`}
-                    </span>
-                    {(viewingMoment.reactions || []).length > 0 && (
-                      <span className="text-white/80">
-                        · {(viewingMoment.reactions || []).length} reaction
-                        {(viewingMoment.reactions || []).length === 1 ? '' : 's'}
-                      </span>
-                    )}
-                    <ChevronUp className="w-3.5 h-3.5 opacity-75" />
-                  </button>
+              {activeMoment.caption && activeMoment.mediaKind !== 'text' && (
+                <div className="absolute bottom-24 inset-x-4 text-center pointer-events-none">
+                  <span className="inline-block px-3.5 py-2 rounded-2xl bg-black/65 backdrop-blur-md text-sm">
+                    {activeMoment.caption}
+                  </span>
                 </div>
+              )}
+            </div>
+
+            {/* Bottom Controls: Viewers (own) OR Quick Reactions + Reply (peer) */}
+            <div className="px-4 pt-2 pb-[calc(1.2rem+env(safe-area-inset-bottom))] bg-gradient-to-t from-black via-black/85 to-transparent z-30">
+              {activeMoment.ownerId === 'me' ? (
+                <button
+                  type="button"
+                  onClick={() => setViewersSheetOpen(true)}
+                  className="w-full h-11 rounded-2xl bg-white/12 backdrop-blur-md text-xs font-semibold flex items-center justify-center gap-2"
+                >
+                  <Eye className="w-4 h-4 text-[var(--shush-accent)]" />
+                  <span>
+                    Viewed by {activeMoment.seenByIds.length}
+                    {activeMoment.reactions && activeMoment.reactions.length > 0
+                      ? ` · ${activeMoment.reactions.length} reaction${
+                          activeMoment.reactions.length === 1 ? '' : 's'
+                        }`
+                      : ''}
+                  </span>
+                </button>
               ) : (
                 <div className="space-y-2.5">
-                  {/* Quick Reactions */}
-                  <div className="flex items-center justify-center gap-2">
-                    {MOMENT_REACTIONS.map((emoji) => (
+                  <div className="flex items-center justify-around">
+                    {QUICK_REACTIONS.map((emoji) => (
                       <button
                         key={emoji}
                         type="button"
-                        onClick={() => handleSendReaction(emoji)}
-                        className={`w-10 h-10 rounded-full flex items-center justify-center text-lg active:scale-125 transition-transform ${
-                          viewingMoment.myReaction === emoji
-                            ? 'bg-white/25 ring-2 ring-[var(--shush-accent)]'
-                            : 'bg-white/12 hover:bg-white/20'
+                        onClick={() => {
+                          hapticTick(10);
+                          onReactToMoment(activeMoment.id, emoji);
+                          onNotify(`Reacted ${emoji}`);
+                        }}
+                        className={`w-10 h-10 rounded-full flex items-center justify-center text-xl active:scale-125 transition-transform ${
+                          activeMoment.myReaction === emoji ? 'bg-white/25 ring-2 ring-white' : 'bg-white/10'
                         }`}
                       >
                         {emoji}
                       </button>
                     ))}
                   </div>
-
-                  {/* Direct Reply to Moment */}
-                  <form onSubmit={handleSendReply} className="flex items-center gap-2">
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const clean = replyText.trim();
+                      if (!clean) return;
+                      hapticTick(10);
+                      onReplyToMoment(activeMoment, clean);
+                      setReplyText('');
+                      onNotify(`Replied to ${activeGroup.ownerName}`);
+                    }}
+                    className="flex items-center gap-2"
+                  >
                     <input
                       type="text"
-                      value={replyDraft}
-                      onChange={(e) => setReplyDraft(e.target.value)}
-                      placeholder={`Reply to ${viewingMoment.ownerName}...`}
-                      className="flex-1 h-11 px-4 rounded-full bg-white/14 border border-white/20 text-sm text-white placeholder:text-white/60 focus:outline-none focus:border-[var(--shush-accent)]"
+                      value={replyText}
+                      onChange={(e) => setReplyText(e.target.value)}
+                      placeholder={`Reply privately to ${activeGroup.ownerName}…`}
+                      className="flex-1 h-11 px-4 rounded-full bg-white/12 border border-white/20 text-sm text-white placeholder-white/60 focus:outline-none"
                     />
                     <button
                       type="submit"
-                      disabled={!replyDraft.trim()}
                       aria-label="Send reply"
-                      className="w-11 h-11 rounded-full shush-brand-gradient text-[var(--shush-accent-fg)] flex items-center justify-center shrink-0 disabled:opacity-40 active:scale-95 transition-transform"
+                      className="w-11 h-11 rounded-full shush-brand-gradient text-[var(--shush-accent-fg)] flex items-center justify-center shrink-0"
                     >
-                      <ShushSendIcon className="w-4 h-4" />
+                      <Send className="w-4 h-4" />
                     </button>
                   </form>
                 </div>
               )}
             </div>
 
-            {/* Seen-By & Reactions Roster Bottom Sheet (Uploader Only) */}
-            <AnimatePresence>
-              {viewersSheetOpen && viewingMoment.ownerId === 'me' && (
-                <motion.div
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  onClick={() => setViewersSheetOpen(false)}
-                  className="absolute inset-0 z-20 bg-black/55 backdrop-blur-xs flex items-end"
+            {/* Own Moment Viewers & Reactions Sheet */}
+            {viewersSheetOpen && (
+              <div
+                className="fixed inset-0 z-50 bg-black/65 flex items-end justify-center"
+                onClick={() => setViewersSheetOpen(false)}
+              >
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-md max-h-[60vh] flex flex-col rounded-t-3xl bg-[var(--shush-surface)] text-[var(--shush-fg)] px-5 pt-3 pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
                 >
-                  <motion.div
-                    initial={{ y: '100%' }}
-                    animate={{ y: 0 }}
-                    exit={{ y: '100%' }}
-                    transition={{ duration: 0.2 }}
-                    onClick={(e) => e.stopPropagation()}
-                    className="w-full max-h-[60%] rounded-t-3xl bg-[var(--shush-surface)] text-[var(--shush-fg)] border-t border-[var(--shush-border)] px-5 pt-3 pb-[calc(1.5rem+env(safe-area-inset-bottom))] flex flex-col"
-                  >
-                    <div className="w-10 h-1.5 rounded-full bg-white/20 mx-auto mb-4 shrink-0" />
-                    <div className="flex items-center justify-between mb-3 shrink-0">
-                      <span className="font-display font-bold text-base">
-                        Seen by ({viewerRows.length})
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setViewersSheetOpen(false)}
-                        className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--shush-muted)]"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-
-                    {viewerRows.length === 0 ? (
-                      <p className="text-xs text-[var(--shush-muted)] text-center py-8">
-                        No contacts have opened this moment yet.
+                  <div className="w-10 h-1.5 rounded-full bg-[var(--shush-border)] mx-auto mb-2" />
+                  <div className="flex items-center justify-between mb-3">
+                    <h3 className="text-base font-display font-bold">
+                      Viewed by ({activeMoment.seenByIds.length})
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setViewersSheetOpen(false)}
+                      aria-label="Close"
+                      className="w-11 h-11 -mr-2 rounded-full flex items-center justify-center text-[var(--shush-muted)]"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+                  <div className="flex-1 overflow-y-auto no-scrollbar space-y-2">
+                    {activeMoment.seenByIds.length === 0 ? (
+                      <p className="text-xs text-[var(--shush-muted)] text-center py-6">
+                        No views yet.
                       </p>
                     ) : (
-                      <div className="overflow-y-auto no-scrollbar space-y-2.5">
-                        {viewerRows.map((row) => (
+                      activeMoment.seenByIds.map((vid) => {
+                        const c = contactMap.get(vid);
+                        const reaction = activeMoment.reactions?.find((r) => r.contactId === vid);
+                        return (
                           <div
-                            key={row.contactId}
-                            className="flex items-center justify-between gap-3 py-1.5"
+                            key={vid}
+                            className="flex items-center justify-between px-3 py-2.5 rounded-xl bg-[var(--shush-bg)]"
                           >
-                            <div className="flex items-center gap-3 min-w-0">
-                              <Avatar
-                                name={row.contact!.displayName}
-                                initials={row.contact!.initials}
-                                avatarUrl={row.contact!.avatarUrl}
-                                accentTone={row.contact!.accentTone}
-                                isOnline={row.contact!.isOnline}
-                                size="sm"
-                              />
-                              <div className="min-w-0">
-                                <div className="text-sm font-semibold truncate">
-                                  {getContactDisplayName(row.contact!)}
-                                </div>
-                                <div className="text-[11px] text-[var(--shush-muted)]">
-                                  {row.seenAt ? `Seen ${formatShortTime(row.seenAt)}` : 'Viewed'}
-                                </div>
-                              </div>
-                            </div>
-                            {row.emoji && <span className="text-xl shrink-0">{row.emoji}</span>}
+                            <span className="text-sm font-medium">{getContactDisplayName(c)}</span>
+                            {reaction ? (
+                              <span className="text-lg">{reaction.emoji}</span>
+                            ) : (
+                              <Heart className="w-3.5 h-3.5 text-[var(--shush-muted)] opacity-40" />
+                            )}
                           </div>
-                        ))}
-                      </div>
+                        );
+                      })
                     )}
-                  </motion.div>
-                </motion.div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Private Memories Archive Modal */}
+      <AnimatePresence>
+        {memoriesOpen && (
+          <motion.div
+            initial={{ opacity: 0, x: 24 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: 24 }}
+            className="fixed inset-0 z-50 bg-[var(--shush-bg)] text-[var(--shush-fg)] flex flex-col"
+          >
+            <header className="px-3 pt-[calc(0.65rem+env(safe-area-inset-top))] pb-2.5 border-b border-[var(--shush-border)] flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMemoriesOpen(false)}
+                  className="w-11 h-11 rounded-full flex items-center justify-center"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+                <div>
+                  <h2 className="text-lg font-display font-bold">Private Memories</h2>
+                  <p className="text-xs text-[var(--shush-muted)]">
+                    Your archived Moments — visible only to you
+                  </p>
+                </div>
+              </div>
+            </header>
+
+            <div className="flex-1 overflow-y-auto no-scrollbar p-4 pb-[calc(1.5rem+env(safe-area-inset-bottom))]">
+              {momentMemories.length === 0 ? (
+                <div className="py-20 text-center px-6">
+                  <History className="w-8 h-8 text-[var(--shush-muted)] mx-auto mb-2.5" />
+                  <p className="text-sm font-semibold">No archived memories yet</p>
+                  <p className="text-xs text-[var(--shush-muted)] mt-1">
+                    Your Moments are automatically saved here privately when you post them.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3">
+                  {momentMemories.map((mem) => (
+                    <div
+                      key={mem.id}
+                      className="rounded-2xl overflow-hidden border border-[var(--shush-border)] bg-[var(--shush-surface)] flex flex-col"
+                    >
+                      <div className="relative aspect-[3/4] bg-black flex items-center justify-center overflow-hidden">
+                        {mem.mediaKind === 'text' ? (
+                          <div
+                            style={{ background: mem.textBg }}
+                            className="w-full h-full flex items-center justify-center p-3 text-center text-white text-sm font-bold"
+                          >
+                            {mem.textContent}
+                          </div>
+                        ) : mem.mediaKind === 'video' && mem.videoDataUrl ? (
+                          <video src={mem.videoDataUrl} muted playsInline className="w-full h-full object-cover" />
+                        ) : (
+                          <img src={mem.imageDataUrl} alt="" className="w-full h-full object-cover" />
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            hapticTick(8);
+                            onClearMemory(mem.id);
+                          }}
+                          aria-label="Remove memory"
+                          className="absolute top-2 right-2 w-8 h-8 rounded-full bg-black/60 text-white flex items-center justify-center"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="p-2.5 text-[11px] text-[var(--shush-muted)] flex items-center justify-between">
+                        <span>{new Date(mem.createdAt).toLocaleDateString()}</span>
+                        <span>{mem.seenByIds.length} views</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
-            </AnimatePresence>
+            </div>
           </motion.div>
         )}
       </AnimatePresence>

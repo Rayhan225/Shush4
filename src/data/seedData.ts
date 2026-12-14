@@ -2,9 +2,15 @@ import type { AppSettings, Contact, ThemeId } from '../types/shush';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'shush-dusk',
+  themeFollowSystem: false,
+  appIconDisguise: 'shush',
+  appLockEnabled: false,
+  lockMode: 'pin',
+  maxFailedUnlockAttempts: 0,
+  hasDecoyPin: false,
   lockOnLeave: false,
   leaveLockDelaySeconds: 30,
-  fingerprintEnabled: true,
+  fingerprintEnabled: false,
   biometricPreference: 'auto',
   privacyScreenOnSwitch: true,
   showActiveStatus: true,
@@ -12,6 +18,22 @@ export const DEFAULT_SETTINGS: AppSettings = {
   readReceipts: true,
   typingIndicators: true,
   momentSeenReceipts: true,
+  requireContactApproval: true,
+  showActiveNowRail: true,
+  saveMomentsToMemories: true,
+  defaultDisappearingTimerSec: 0,
+  notificationPrivacy: 'full',
+  quietHours: { enabled: false, startHour: 23, endHour: 7 },
+  notificationTone: 'chime',
+  ringtone: 'pulse',
+  inAppSoundsEnabled: true,
+  autoDownloadRules: {
+    wifi: { photos: true, audio: true, videos: true, files: true },
+    cellular: { photos: true, audio: true, videos: false, files: false },
+  },
+  mediaRetentionDays: 0,
+  autoBackupSchedule: 'off',
+  autoBackupWifiOnly: true,
   batterySaverMode: 'auto',
   bandwidthSaverMode: 'auto',
   mediaDownloadPreference: 'ask',
@@ -35,7 +57,24 @@ const VALID_THEMES = new Set<ThemeId>([
 ]);
 
 export function normalizeSettings(partial?: Partial<AppSettings>): AppSettings {
-  const merged = { ...DEFAULT_SETTINGS, ...(partial || {}) };
+  const merged: AppSettings = {
+    ...DEFAULT_SETTINGS,
+    ...(partial || {}),
+    quietHours: {
+      ...DEFAULT_SETTINGS.quietHours!,
+      ...(partial?.quietHours || {}),
+    },
+    autoDownloadRules: {
+      wifi: {
+        ...DEFAULT_SETTINGS.autoDownloadRules!.wifi,
+        ...(partial?.autoDownloadRules?.wifi || {}),
+      },
+      cellular: {
+        ...DEFAULT_SETTINGS.autoDownloadRules!.cellular,
+        ...(partial?.autoDownloadRules?.cellular || {}),
+      },
+    },
+  };
   const rawTheme = String(merged.theme || 'shush-dusk');
   if (rawTheme === 'dark') merged.theme = 'shush-dusk';
   else if (rawTheme === 'light') merged.theme = 'shush-daylight';

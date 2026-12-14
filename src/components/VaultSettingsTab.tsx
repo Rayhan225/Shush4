@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
+  ArrowLeft,
   KeyRound,
   Download,
   Upload,
@@ -31,13 +32,28 @@ import {
   ChevronRight,
   Search,
   Ban,
+  Star,
+  Bell,
+  Moon,
+  Timer,
+  ShieldAlert,
+  Smartphone,
+  UserCheck,
+  History,
+  Sparkles as SparklesIcon,
 } from 'lucide-react';
 import type {
+  AppIconDisguiseId,
   AppSettings,
+  AutoBackupSchedule,
   AutoSaverMode,
   BiometricPreference,
+  DisappearingTimerSec,
   LeaveLockDelay,
+  LockMode,
   MediaDownloadPreference,
+  NotificationPrivacyMode,
+  NotificationToneId,
   UserIdentity,
   VaultData,
 } from '../types/shush';
@@ -58,7 +74,7 @@ import {
 import { SHUSH_THEMES } from '../data/themes';
 import type { DevicePowerNetworkState } from '../hooks/useDevicePowerNetwork';
 import { getShushAndroidBridge } from '../config/relayEndpoint';
-import { hapticTick } from '../transport/transportClient';
+import { hapticTick, playNotificationTone } from '../transport/transportClient';
 import { useBackHandler } from '../utils/backNavigation';
 import { SUPPORTED_LANGUAGES, getDefaultPreferredLanguage } from '../utils/translator';
 import {
@@ -90,11 +106,25 @@ interface VaultSettingsTabProps {
   vaultData: VaultData;
   currentPin: string;
   powerNet: DevicePowerNetworkState;
-  onUpdateProfile: (patch: { displayName?: string; avatarDataUrl?: string }) => Promise<void>;
+  onUpdateProfile: (patch: {
+    displayName?: string;
+    avatarDataUrl?: string;
+    bio?: string;
+    statusEmoji?: string;
+  }) => Promise<void>;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
-  onChangePin: (newPin: string) => Promise<void>;
+  onConfigureAppLock: (config: {
+    enabled: boolean;
+    lockMode?: LockMode;
+    newSecret?: string;
+    currentSecret?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onConfigureDecoyPin: (decoySecret: string | null) => Promise<{ ok: boolean; error?: string }>;
+  onChangePin: (newPin: string, newLockMode?: LockMode) => Promise<void>;
   onMarkBackedUp: () => void;
   onRestoreBackupData: (restored: VaultData) => Promise<void>;
+  onOpenStarredHub: () => void;
+  onOpenStorageManager: () => void;
   onLockNow: () => void;
   onWipeVault: () => void;
   onUnblockContact?: (rendezvousId: string) => void;
@@ -117,9 +147,13 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
   powerNet,
   onUpdateProfile,
   onUpdateSettings,
+  onConfigureAppLock,
+  onConfigureDecoyPin,
   onChangePin,
   onMarkBackedUp,
   onRestoreBackupData,
+  onOpenStarredHub,
+  onOpenStorageManager,
   onLockNow,
   onWipeVault,
   onUnblockContact,
@@ -127,10 +161,39 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
   onShareInvite,
   onNotify,
 }) => {
-  // Profile edit
+  // Settings Drill-Down Category & Search
+  type SettingsCategory =
+    | null
+    | 'appearance'
+    | 'security'
+    | 'privacy'
+    | 'notifications'
+    | 'media'
+    | 'backup'
+    | 'device';
+  const [activeCategory, setActiveCategory] = useState<SettingsCategory>(null);
+  const [settingsSearch, setSettingsSearch] = useState('');
+
+  // Profile edit + Rich About / Emoji status
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(identity.displayName);
+  const [editingBio, setEditingBio] = useState(false);
+  const [bioDraft, setBioDraft] = useState(identity.bio || '');
+  const [statusEmojiDraft, setStatusEmojiDraft] = useState(identity.statusEmoji || '');
   const avatarInputRef = useRef<HTMLInputElement>(null);
+
+  // Optional App Lock Setup / Disable & Decoy PIN sheets
+  const [lockSetupOpen, setLockSetupOpen] = useState<'enable' | 'disable' | null>(null);
+  const [lockSetupMode, setLockSetupMode] = useState<LockMode>(settings.lockMode || 'pin');
+  const [lockSecret1, setLockSecret1] = useState('');
+  const [lockSecret2, setLockSecret2] = useState('');
+  const [lockSetupErr, setLockSetupErr] = useState('');
+  const [lockSetupBusy, setLockSetupBusy] = useState(false);
+
+  const [decoyModalOpen, setDecoyModalOpen] = useState(false);
+  const [decoyInput, setDecoyInput] = useState('');
+  const [decoyErr, setDecoyErr] = useState('');
+  const [decoyBusy, setDecoyBusy] = useState(false);
 
   // Device compatibility & storage readouts
   const [deviceSecurityCaps, setDeviceSecurityCaps] = useState<DeviceSecurityCapabilities | null>(
@@ -458,7 +521,9 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
       setSeedPinError('');
       onMarkBackedUp();
     } else {
-      setSeedPinError('Incorrect PIN.');
+      setSeedPinError(
+        settings.lockMode === 'passphrase' ? 'Incorrect passphrase.' : 'Incorrect PIN.'
+      );
     }
   };
 
@@ -515,18 +580,75 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
     e.preventDefault();
     setPinErr('');
     if (oldPinVal !== currentPin) {
-      setPinErr('Current PIN is incorrect.');
+      setPinErr(`Current ${settings.lockMode === 'passphrase' ? 'passphrase' : 'PIN'} is incorrect.`);
       return;
     }
-    if (!/^\d{6}$/.test(newPinVal)) {
+    if ((settings.lockMode || 'pin') === 'pin' && !/^\d{6}$/.test(newPinVal)) {
       setPinErr('PIN must be 6 digits.');
       return;
     }
-    await onChangePin(newPinVal);
+    if ((settings.lockMode || 'pin') === 'passphrase' && newPinVal.trim().length < 6) {
+      setPinErr('Passphrase must be at least 6 characters.');
+      return;
+    }
+    await onChangePin(newPinVal.trim(), settings.lockMode || 'pin');
     setPinModalOpen(false);
     setOldPinVal('');
     setNewPinVal('');
   };
+
+  useBackHandler(Boolean(lockSetupOpen), 85, () => setLockSetupOpen(null));
+  useBackHandler(decoyModalOpen, 85, () => setDecoyModalOpen(false));
+  useBackHandler(activeCategory !== null, 60, () => setActiveCategory(null));
+
+  const qSearch = settingsSearch.trim().toLowerCase();
+  const showCategory = (cat: Exclude<SettingsCategory, null>, ...keywords: string[]) => {
+    if (qSearch) {
+      return keywords.some((k) => k.toLowerCase().includes(qSearch));
+    }
+    return activeCategory === cat;
+  };
+
+  const categoryTitles: Record<Exclude<SettingsCategory, null>, string> = {
+    appearance: 'Appearance & Language',
+    security: 'App Lock & Security',
+    privacy: 'Privacy & Activity',
+    notifications: 'Notifications & Sounds',
+    media: 'Battery, Data & Media',
+    backup: 'Backup & Recovery',
+    device: 'Device, Storage & Reset',
+  };
+
+  const starredTotal = useMemo(() => {
+    let count = 0;
+    for (const list of Object.values(vaultData.messages || {})) {
+      for (const m of list || []) {
+        if (m.starred) count += 1;
+      }
+    }
+    return count;
+  }, [vaultData.messages]);
+
+  const activeThemeObj = useMemo(
+    () => SHUSH_THEMES.find((t) => t.id === settings.theme) || SHUSH_THEMES[0],
+    [settings.theme]
+  );
+
+  const networkTotalBytes =
+    (vaultData.dataUsage?.messagesBytes || 0) +
+    (vaultData.dataUsage?.mediaBytes || 0) +
+    (vaultData.dataUsage?.p2pBytes || 0) +
+    (vaultData.dataUsage?.callsBytes || 0);
+
+  const anySearchSectionMatches =
+    !qSearch ||
+    showCategory('appearance', 'appearance', 'theme', 'dark', 'light', 'amoled', 'icon', 'disguise', 'language', 'translate') ||
+    showCategory('notifications', 'notification', 'quiet', 'dnd', 'sound', 'tone', 'ringtone', 'privacy', 'mute') ||
+    showCategory('privacy', 'privacy', 'active', 'last seen', 'read', 'typing', 'moment', 'disappearing', 'timer', 'request', 'approval', 'memories', 'blocked') ||
+    showCategory('security', 'lock', 'pin', 'passphrase', 'security', 'biometric', 'fingerprint', 'face', 'decoy', 'duress', 'wipe', 'screenshot', 'recents', 'blur') ||
+    showCategory('media', 'battery', 'bandwidth', 'data', 'media', 'download', 'wifi', 'mobile', 'cellular', 'hd', 'haptic', 'ping', 'call') ||
+    showCategory('device', 'device', 'storage', 'cache', 'network', 'usage', 'permission', 'camera', 'microphone', 'cleanup', 'reset', 'wipe', 'delete') ||
+    showCategory('backup', 'backup', 'recovery', 'words', 'seed', 'google', 'drive', 'cloud', 'export', 'import', 'restore', 'schedule', 'auto');
 
   const leaveDelayOptions: { label: string; value: LeaveLockDelay }[] = [
     { label: 'Now', value: 0 },
@@ -554,6 +676,37 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
     { label: 'PIN only', value: 'pin-only' },
   ];
 
+  const toneOptions: { label: string; value: NotificationToneId }[] = [
+    { label: 'Chime', value: 'chime' },
+    { label: 'Pulse', value: 'pulse' },
+    { label: 'Bamboo', value: 'bamboo' },
+    { label: 'Bell', value: 'bell' },
+    { label: 'Silent', value: 'silent' },
+  ];
+
+  const privacyNotifOptions: { label: string; value: NotificationPrivacyMode }[] = [
+    { label: 'Name & Text', value: 'full' },
+    { label: 'Name Only', value: 'name-only' },
+    { label: 'Hidden', value: 'hidden' },
+  ];
+
+  const defaultTimerOptions: { label: string; value: DisappearingTimerSec }[] = [
+    { label: 'Off', value: 0 },
+    { label: '5m', value: 300 },
+    { label: '1h', value: 3600 },
+    { label: '24h', value: 86400 },
+    { label: '7d', value: 604800 },
+  ];
+
+  const disguiseOptions: { id: AppIconDisguiseId; label: string; badge: string }[] = [
+    { id: 'shush', label: 'Shush', badge: 'Default' },
+    { id: 'calculator', label: 'Calculator', badge: 'Stealth' },
+    { id: 'notes', label: 'Notes', badge: 'Stealth' },
+    { id: 'minimal', label: 'Minimal', badge: 'Mono' },
+  ];
+
+  const statusEmojiChoices = ['', '✨', '🎧', '💻', '🌙', '☕', '✈️', '🔕', '🎯'];
+
   const renderToggle = (checked: boolean, onToggle: () => void, label: string) => (
     <button
       type="button"
@@ -575,27 +728,90 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
 
   return (
     <div className="flex flex-col h-full relative bg-[var(--shush-bg)] text-[var(--shush-fg)]">
-      <header className="shrink-0 min-h-[56px] px-4 pt-[calc(0.75rem+env(safe-area-inset-top))] pb-2.5 flex items-center justify-between bg-[var(--shush-bg)]/95 backdrop-blur-md border-b border-[var(--shush-border)] sticky top-0 z-20">
-        <span className="font-display text-xl font-bold tracking-tight">Settings</span>
-        <button
-          type="button"
-          onClick={onLockNow}
-          className="h-10 px-3.5 rounded-xl bg-[var(--shush-accent-soft)] text-[var(--shush-accent)] text-xs font-semibold inline-flex items-center gap-1.5 active:scale-95 transition-transform"
-        >
-          <ShushLockIcon className="w-3.5 h-3.5" />
-          Lock
-        </button>
+      <header className="shrink-0 min-h-[56px] px-4 pt-[calc(0.75rem+env(safe-area-inset-top))] pb-2.5 flex items-center justify-between gap-2 bg-[var(--shush-bg)]/95 backdrop-blur-md border-b border-[var(--shush-border)] sticky top-0 z-20">
+        {activeCategory && !qSearch ? (
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => {
+                hapticTick(6);
+                setActiveCategory(null);
+              }}
+              aria-label="Back to Settings"
+              className="w-11 h-11 -ml-2 rounded-full flex items-center justify-center active:scale-95 transition-transform shrink-0"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <h1 className="font-display text-lg font-bold tracking-tight truncate">
+              {categoryTitles[activeCategory]}
+            </h1>
+          </div>
+        ) : (
+          <h1 className="font-display text-xl font-bold tracking-tight">Settings</h1>
+        )}
+
+        {!activeCategory && (
+          settings.appLockEnabled ? (
+            <button
+              type="button"
+              onClick={onLockNow}
+              className="h-10 px-3.5 rounded-xl bg-[var(--shush-accent-soft)] text-[var(--shush-accent)] text-xs font-semibold inline-flex items-center gap-1.5 active:scale-95 transition-transform shrink-0"
+            >
+              <ShushLockIcon className="w-3.5 h-3.5" />
+              Lock
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setLockSetupMode('pin');
+                setLockSecret1('');
+                setLockSecret2('');
+                setLockSetupErr('');
+                setLockSetupOpen('enable');
+              }}
+              className="h-10 px-3.5 rounded-xl bg-[var(--shush-surface)] border border-[var(--shush-border)] text-xs font-semibold text-[var(--shush-accent)] inline-flex items-center gap-1.5 active:scale-95 transition-transform shrink-0"
+            >
+              <ShushLockIcon className="w-3.5 h-3.5" />
+              Set Up Lock
+            </button>
+          )
+        )}
       </header>
 
-      <div className="flex-1 overflow-y-auto no-scrollbar px-4 py-4 pb-24 space-y-5">
-        {!identity.hasBackedUp && (
+      <div className="flex-1 overflow-y-auto no-scrollbar px-4 py-3 pb-24 space-y-4">
+        {/* Settings Search Bar (shown on Hub or while actively searching) */}
+        {(!activeCategory || qSearch) && (
+          <div className="relative">
+            <Search className="w-4 h-4 text-[var(--shush-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={settingsSearch}
+              onChange={(e) => setSettingsSearch(e.target.value)}
+              placeholder="Search settings (lock, decoy, quiet hours, backup…)"
+              className="w-full h-11 pl-10 pr-10 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)] text-sm focus:outline-none focus:border-[var(--shush-accent)]"
+            />
+            {settingsSearch && (
+              <button
+                type="button"
+                onClick={() => setSettingsSearch('')}
+                aria-label="Clear search"
+                className="absolute right-1 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center text-[var(--shush-muted)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {!activeCategory && !qSearch && !identity.hasBackedUp && (
           <div className="p-3.5 rounded-2xl bg-amber-500/12 border border-amber-500/30 flex items-center justify-between gap-3">
             <div className="flex items-start gap-2.5">
               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
               <div className="text-xs">
                 <div className="font-semibold text-amber-400">Save a recovery copy</div>
                 <div className="text-[var(--shush-muted)]">
-                  Keep your recovery words somewhere safe.
+                  Keep your 12 recovery words somewhere safe.
                 </div>
               </div>
             </div>
@@ -607,14 +823,15 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
                 setSeedPinError('');
                 setSeedModalOpen(true);
               }}
-              className="h-8 px-3 rounded-lg bg-amber-400 text-[#120C04] text-xs font-semibold shrink-0"
+              className="h-9 px-3.5 rounded-xl bg-amber-400 text-[#120C04] text-xs font-semibold shrink-0"
             >
               View
             </button>
           </div>
         )}
 
-        {/* Profile Card */}
+        {/* Profile Card (Shown on Main Settings Hub) */}
+        {!activeCategory && !qSearch && (
         <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] p-4">
           <input
             ref={avatarInputRef}
@@ -689,6 +906,75 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
             </div>
           </div>
 
+          {/* Rich About / Bio & Emoji Status */}
+          <div className="mb-3.5 p-3 rounded-2xl bg-[var(--shush-bg)] border border-[var(--shush-border)]">
+            {editingBio ? (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await onUpdateProfile({
+                    bio: bioDraft.trim(),
+                    statusEmoji: statusEmojiDraft,
+                  });
+                  setEditingBio(false);
+                }}
+                className="space-y-2.5"
+              >
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                  {statusEmojiChoices.map((em) => (
+                    <button
+                      key={em || 'none'}
+                      type="button"
+                      onClick={() => setStatusEmojiDraft(em)}
+                      className={`h-8 min-w-[32px] px-2 rounded-lg text-sm flex items-center justify-center ${
+                        statusEmojiDraft === em
+                          ? 'bg-[var(--shush-accent)] text-[var(--shush-accent-fg)]'
+                          : 'bg-[var(--shush-surface)]'
+                      }`}
+                    >
+                      {em || 'None'}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={bioDraft}
+                    onChange={(e) => setBioDraft(e.target.value)}
+                    maxLength={80}
+                    placeholder="Add a short About / status line…"
+                    className="flex-1 h-9 px-3 rounded-lg bg-[var(--shush-surface)] border border-[var(--shush-border)] text-xs focus:outline-none focus:border-[var(--shush-accent)]"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 px-3 rounded-lg shush-brand-gradient text-[var(--shush-accent-fg)] text-xs font-semibold shrink-0"
+                  >
+                    Save
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setBioDraft(identity.bio || '');
+                  setStatusEmojiDraft(identity.statusEmoji || '');
+                  setEditingBio(true);
+                }}
+                className="w-full flex items-center justify-between gap-2 text-left"
+              >
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-[var(--shush-muted)]">About &amp; Status</div>
+                  <div className="text-xs text-[var(--shush-fg)] truncate mt-0.5">
+                    {identity.statusEmoji ? `${identity.statusEmoji} ` : ''}
+                    {identity.bio || 'Tap to add an About line or emoji status'}
+                  </div>
+                </div>
+                <Pencil className="w-3.5 h-3.5 text-[var(--shush-muted)] shrink-0" />
+              </button>
+            )}
+          </div>
+
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
@@ -708,12 +994,191 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
             </button>
           </div>
         </section>
+        )}
 
-        {/* Appearance & Themes (Matched to Shush Icon + 4 Curated Palettes) */}
+        {/* Native WhatsApp/Signal-Style Drill-Down Settings Hub */}
+        {!activeCategory && !qSearch && (
+          <>
+            <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] overflow-hidden divide-y divide-[var(--shush-border)]">
+              <button
+                type="button"
+                onClick={() => {
+                  hapticTick(8);
+                  onOpenStarredHub();
+                }}
+                className="w-full px-4 py-3.5 flex items-center gap-3.5 text-left active:bg-[var(--shush-elevated)]/60 transition-colors"
+              >
+                <div className="w-10 h-10 rounded-2xl bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+                  <Star className="w-5 h-5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-semibold">Starred Messages</div>
+                  <div className="text-xs text-[var(--shush-muted)] tabular-nums">
+                    {starredTotal === 0
+                      ? 'No starred messages yet'
+                      : `${starredTotal} saved message${starredTotal === 1 ? '' : 's'}`}
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-[var(--shush-muted)] shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  hapticTick(8);
+                  onOpenStorageManager();
+                }}
+                className="w-full px-4 py-3.5 flex items-center gap-3.5 text-left active:bg-[var(--shush-elevated)]/60 transition-colors"
+              >
+                <div className="w-10 h-10 rounded-2xl bg-[var(--shush-accent-soft)] text-[var(--shush-accent)] flex items-center justify-center shrink-0">
+                  <HardDrive className="w-5 h-5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-semibold">Storage &amp; Network Data</div>
+                  <div className="text-xs text-[var(--shush-muted)] tabular-nums truncate">
+                    {storageInfo ? formatStorageBytes(storageInfo.usageBytes) : 'Measuring…'}
+                    {networkTotalBytes > 0 ? ` · ${formatStorageBytes(networkTotalBytes)} transferred` : ' · per-chat cleanup'}
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-[var(--shush-muted)] shrink-0" />
+              </button>
+            </section>
+
+            <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] overflow-hidden divide-y divide-[var(--shush-border)]">
+              {(
+                [
+                  {
+                    id: 'security' as const,
+                    title: 'App Lock & Security',
+                    subtitle: settings.appLockEnabled
+                      ? `${settings.lockMode === 'passphrase' ? 'Passphrase' : '6-digit PIN'}${
+                          settings.fingerprintEnabled ? ' + Biometrics' : ''
+                        }${settings.hasDecoyPin ? ' · Decoy active' : ''}`
+                      : 'Lock screen off · Tap to configure',
+                    icon: <ShushLockIcon className="w-5 h-5 text-[var(--shush-accent)]" />,
+                    tint: 'bg-[var(--shush-accent-soft)]',
+                  },
+                  {
+                    id: 'privacy' as const,
+                    title: 'Privacy & Activity',
+                    subtitle: `${settings.readReceipts ? 'Read receipts on' : 'Read receipts off'}${
+                      (vaultData.blockedContacts || []).length > 0
+                        ? ` · ${(vaultData.blockedContacts || []).length} blocked`
+                        : ''
+                    }`,
+                    icon: <Eye className="w-5 h-5 text-emerald-400" />,
+                    tint: 'bg-emerald-500/12',
+                  },
+                  {
+                    id: 'notifications' as const,
+                    title: 'Notifications & Sounds',
+                    subtitle: settings.quietHours?.enabled
+                      ? `Quiet hours ${String(settings.quietHours.startHour).padStart(2, '0')}:00–${String(settings.quietHours.endHour).padStart(2, '0')}:00`
+                      : `Lock screen: ${
+                          settings.notificationPrivacy === 'hidden'
+                            ? 'Hidden'
+                            : settings.notificationPrivacy === 'name-only'
+                              ? 'Name only'
+                              : 'Full preview'
+                        }`,
+                    icon: <Bell className="w-5 h-5 text-sky-400" />,
+                    tint: 'bg-sky-500/12',
+                  },
+                  {
+                    id: 'appearance' as const,
+                    title: 'Appearance & Language',
+                    subtitle: `${activeThemeObj.name}${
+                      settings.appIconDisguise && settings.appIconDisguise !== 'shush'
+                        ? ` · ${settings.appIconDisguise} disguise`
+                        : ''
+                    }`,
+                    icon: <ShushPaletteIcon className="w-5 h-5 text-violet-400" />,
+                    tint: 'bg-violet-500/12',
+                  },
+                  {
+                    id: 'media' as const,
+                    title: 'Battery, Data & Media',
+                    subtitle:
+                      powerNet.batteryLevel !== null
+                        ? `Battery ${powerNet.batteryLevel}%${
+                            powerNet.networkEffectiveType
+                              ? ` · ${powerNet.networkEffectiveType.toUpperCase()}`
+                              : ''
+                          }`
+                        : 'Auto-download rules & call data saver',
+                    icon: <ShushBatteryLeafIcon className="w-5 h-5 text-teal-400" />,
+                    tint: 'bg-teal-500/12',
+                  },
+                  {
+                    id: 'backup' as const,
+                    title: 'Backup & Recovery',
+                    subtitle: driveSession
+                      ? `Google Drive · ${driveSession.email || 'Connected'}`
+                      : identity.hasBackedUp
+                        ? 'Recovery words saved'
+                        : 'Action needed · save 12 recovery words',
+                    icon: <Cloud className="w-5 h-5 text-cyan-400" />,
+                    tint: 'bg-cyan-500/12',
+                  },
+                  {
+                    id: 'device' as const,
+                    title: 'Device Permissions & Reset',
+                    subtitle: `Camera ${permStatus.camera} · Mic ${permStatus.microphone}`,
+                    icon: <Smartphone className="w-5 h-5 text-[var(--shush-muted)]" />,
+                    tint: 'bg-[var(--shush-elevated)]',
+                  },
+                ]
+              ).map((row) => (
+                <button
+                  key={row.id}
+                  type="button"
+                  onClick={() => {
+                    hapticTick(8);
+                    setActiveCategory(row.id);
+                  }}
+                  className="w-full px-4 py-3.5 flex items-center gap-3.5 text-left active:bg-[var(--shush-elevated)]/60 transition-colors"
+                >
+                  <div className={`w-10 h-10 rounded-2xl ${row.tint} flex items-center justify-center shrink-0`}>
+                    {row.icon}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-semibold truncate">{row.title}</div>
+                    <div className="text-xs text-[var(--shush-muted)] truncate mt-0.5 tabular-nums">
+                      {row.subtitle}
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-[var(--shush-muted)] shrink-0" />
+                </button>
+              ))}
+            </section>
+          </>
+        )}
+
+        {qSearch && !anySearchSectionMatches && (
+          <div className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] p-8 text-center">
+            <p className="text-sm font-semibold">No matching settings</p>
+            <p className="text-xs text-[var(--shush-muted)] mt-1">
+              Try searching for lock, decoy, theme, quiet hours, or backup.
+            </p>
+          </div>
+        )}
+
+        {/* Appearance & Themes (Matched to Shush Icon + Curated Palettes + System Auto + App Disguise) */}
+        {showCategory('appearance', 'appearance', 'theme', 'dark', 'light', 'amoled', 'icon', 'disguise', 'language', 'translate') && (
         <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] p-4 space-y-3">
-          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--shush-muted)]">
-            <ShushPaletteIcon className="w-4 h-4 text-[var(--shush-accent)]" />
-            <span>Appearance & Themes</span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[var(--shush-muted)]">
+              <ShushPaletteIcon className="w-4 h-4 text-[var(--shush-accent)]" />
+              <span>Appearance &amp; Themes</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-[var(--shush-muted)]">Auto system</span>
+              {renderToggle(
+                Boolean(settings.themeFollowSystem),
+                () => onUpdateSettings({ themeFollowSystem: !settings.themeFollowSystem }),
+                'Follow system dark and light theme'
+              )}
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-2.5">
@@ -723,7 +1188,7 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => onUpdateSettings({ theme: t.id })}
+                  onClick={() => onUpdateSettings({ theme: t.id, themeFollowSystem: false })}
                   className={`p-2.5 rounded-2xl border text-left transition-all active:scale-[0.98] ${
                     selected
                       ? 'border-[var(--shush-accent)] bg-[var(--shush-accent-soft)]'
@@ -758,7 +1223,37 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
             })}
           </div>
 
-          {/* Preferred Translation Language (used when long-pressing a message -> Translate) */}
+          {/* App Icon Disguise */}
+          <div className="pt-3 border-t border-[var(--shush-border)] space-y-2">
+            <div className="flex items-center gap-2 text-xs font-semibold">
+              <Smartphone className="w-4 h-4 text-[var(--shush-accent)]" />
+              <span>App Icon &amp; Title Disguise</span>
+            </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {disguiseOptions.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    hapticTick(8);
+                    onUpdateSettings({ appIconDisguise: opt.id });
+                    getShushAndroidBridge()?.setAppIconDisguise?.(opt.id);
+                    onNotify(`App disguise set to ${opt.label}.`);
+                  }}
+                  className={`py-2 px-1.5 rounded-xl border text-center transition-colors ${
+                    (settings.appIconDisguise || 'shush') === opt.id
+                      ? 'border-[var(--shush-accent)] bg-[var(--shush-accent-soft)] text-[var(--shush-fg)]'
+                      : 'border-[var(--shush-border)] bg-[var(--shush-bg)] text-[var(--shush-muted)]'
+                  }`}
+                >
+                  <div className="text-[11px] font-semibold truncate">{opt.label}</div>
+                  <div className="text-[9.5px] opacity-70">{opt.badge}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Preferred Translation Language */}
           {(() => {
             const activeCode = settings.preferredLanguage || getDefaultPreferredLanguage();
             const activeLang =
@@ -800,8 +1295,189 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
             );
           })()}
         </section>
+        )}
+
+        {/* Notifications, Lock-Screen Privacy, Quiet Hours & Tones */}
+        {showCategory('notifications', 'notification', 'quiet', 'dnd', 'sound', 'tone', 'ringtone', 'privacy', 'mute') && (
+        <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] overflow-hidden divide-y divide-[var(--shush-border)]">
+          <div className="px-4 py-3 text-xs font-semibold text-[var(--shush-muted)]">
+            Notifications &amp; Sounds
+          </div>
+
+          <div className="px-4 py-3.5 space-y-2.5">
+            <div className="flex items-center gap-3">
+              <Bell className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+              <div>
+                <div className="text-sm font-medium">Lock-screen notification privacy</div>
+                <div className="text-xs text-[var(--shush-muted)]">
+                  Control how much detail appears on your lock screen
+                </div>
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {privacyNotifOptions.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => onUpdateSettings({ notificationPrivacy: opt.value })}
+                  className={`h-10 rounded-xl text-xs font-medium transition-colors ${
+                    (settings.notificationPrivacy || 'full') === opt.value
+                      ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
+                      : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="px-4 py-3.5 space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <Moon className="w-5 h-5 text-[var(--shush-secondary)] shrink-0" />
+                <div>
+                  <div className="text-sm font-medium">Quiet hours (Do Not Disturb)</div>
+                  <div className="text-xs text-[var(--shush-muted)]">
+                    Silence message alerts automatically during sleeping hours
+                  </div>
+                </div>
+              </div>
+              {renderToggle(
+                Boolean(settings.quietHours?.enabled),
+                () =>
+                  onUpdateSettings({
+                    quietHours: {
+                      enabled: !settings.quietHours?.enabled,
+                      startHour: settings.quietHours?.startHour ?? 23,
+                      endHour: settings.quietHours?.endHour ?? 7,
+                    },
+                  }),
+                'Quiet hours'
+              )}
+            </div>
+
+            {settings.quietHours?.enabled && (
+              <div className="pl-8 grid grid-cols-2 gap-2">
+                <label className="text-xs text-[var(--shush-muted)]">
+                  From
+                  <select
+                    value={settings.quietHours.startHour}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        quietHours: { ...settings.quietHours!, startHour: Number(e.target.value) },
+                      })
+                    }
+                    className="mt-1 w-full h-9 px-2.5 rounded-lg bg-[var(--shush-bg)] border border-[var(--shush-border)] text-xs text-[var(--shush-fg)]"
+                  >
+                    {Array.from({ length: 24 }, (_, h) => (
+                      <option key={h} value={h}>
+                        {String(h).padStart(2, '0')}:00
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="text-xs text-[var(--shush-muted)]">
+                  Until
+                  <select
+                    value={settings.quietHours.endHour}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        quietHours: { ...settings.quietHours!, endHour: Number(e.target.value) },
+                      })
+                    }
+                    className="mt-1 w-full h-9 px-2.5 rounded-lg bg-[var(--shush-bg)] border border-[var(--shush-border)] text-xs text-[var(--shush-fg)]"
+                  >
+                    {Array.from({ length: 24 }, (_, h) => (
+                      <option key={h} value={h}>
+                        {String(h).padStart(2, '0')}:00
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
+          </div>
+
+          <div className="px-4 py-3.5 space-y-2.5">
+            <div className="flex items-center gap-3">
+              <Volume2 className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+              <div>
+                <div className="text-sm font-medium">Message notification tone</div>
+                <div className="text-xs text-[var(--shush-muted)]">Tap any sound to preview</div>
+              </div>
+            </div>
+            <div className="grid grid-cols-5 gap-1.5">
+              {toneOptions.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => {
+                    onUpdateSettings({ notificationTone: opt.value });
+                    playNotificationTone(opt.value);
+                  }}
+                  className={`h-10 rounded-xl text-[11px] font-medium transition-colors ${
+                    (settings.notificationTone || 'chime') === opt.value
+                      ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
+                      : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="px-4 py-3.5 space-y-2.5">
+            <div className="flex items-center gap-3">
+              <ShushCallsIcon className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+              <div>
+                <div className="text-sm font-medium">Call ringtone</div>
+                <div className="text-xs text-[var(--shush-muted)]">Incoming call alert tone</div>
+              </div>
+            </div>
+            <div className="grid grid-cols-5 gap-1.5">
+              {toneOptions.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => {
+                    onUpdateSettings({ ringtone: opt.value });
+                    playNotificationTone(opt.value);
+                  }}
+                  className={`h-10 rounded-xl text-[11px] font-medium transition-colors ${
+                    (settings.ringtone || 'pulse') === opt.value
+                      ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
+                      : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <SparklesIcon className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+              <div>
+                <div className="text-sm font-medium">In-app sounds</div>
+                <div className="text-xs text-[var(--shush-muted)]">
+                  Soft sounds when receiving messages inside Shush
+                </div>
+              </div>
+            </div>
+            {renderToggle(
+              settings.inAppSoundsEnabled !== false,
+              () => onUpdateSettings({ inAppSoundsEnabled: settings.inAppSoundsEnabled === false }),
+              'In-app sounds'
+            )}
+          </div>
+        </section>
+        )}
 
         {/* Privacy & Activity Controls */}
+        {showCategory('privacy', 'privacy', 'active', 'last seen', 'read', 'typing', 'moment', 'disappearing', 'timer', 'request', 'approval', 'memories', 'blocked') && (
         <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] overflow-hidden divide-y divide-[var(--shush-border)]">
           <div className="px-4 py-3 text-xs font-semibold text-[var(--shush-muted)]">
             Privacy & Activity
@@ -892,6 +1568,85 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
             )}
           </div>
 
+          <div className="px-4 py-3.5 space-y-2.5">
+            <div className="flex items-center gap-3">
+              <Timer className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+              <div>
+                <div className="text-sm font-medium">Default disappearing timer</div>
+                <div className="text-xs text-[var(--shush-muted)]">
+                  Applied automatically to every new conversation
+                </div>
+              </div>
+            </div>
+            <div className="grid grid-cols-5 gap-1.5">
+              {defaultTimerOptions.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => onUpdateSettings({ defaultDisappearingTimerSec: opt.value })}
+                  className={`h-10 rounded-xl text-xs font-medium transition-colors ${
+                    (settings.defaultDisappearingTimerSec || 0) === opt.value
+                      ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
+                      : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <UserCheck className="w-5 h-5 text-[var(--shush-secondary)] shrink-0" />
+              <div>
+                <div className="text-sm font-medium">Approve new contact requests</div>
+                <div className="text-xs text-[var(--shush-muted)]">
+                  Review unknown people before sharing read receipts or status
+                </div>
+              </div>
+            </div>
+            {renderToggle(
+              settings.requireContactApproval !== false,
+              () => onUpdateSettings({ requireContactApproval: settings.requireContactApproval === false }),
+              'Approve new contact requests'
+            )}
+          </div>
+
+          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <Eye className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+              <div>
+                <div className="text-sm font-medium">Show Active Now strip</div>
+                <div className="text-xs text-[var(--shush-muted)]">
+                  Quick horizontal avatar bar at the top of your inbox
+                </div>
+              </div>
+            </div>
+            {renderToggle(
+              settings.showActiveNowRail !== false,
+              () => onUpdateSettings({ showActiveNowRail: settings.showActiveNowRail === false }),
+              'Show Active Now strip'
+            )}
+          </div>
+
+          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <History className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+              <div>
+                <div className="text-sm font-medium">Save own Moments to Memories</div>
+                <div className="text-xs text-[var(--shush-muted)]">
+                  Keep a private archive of your expired Moments on this phone
+                </div>
+              </div>
+            </div>
+            {renderToggle(
+              settings.saveMomentsToMemories !== false,
+              () => onUpdateSettings({ saveMomentsToMemories: settings.saveMomentsToMemories === false }),
+              'Save Moments to Memories'
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => {
@@ -917,98 +1672,78 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
             </div>
           </button>
         </section>
+        )}
 
-        {/* Unlock & Device Lock (Universal Fingerprint / Face ID / PIN) */}
+        {/* Unlock & Security (Optional App Lock + Passphrase + Decoy PIN + Auto-Wipe + FLAG_SECURE) */}
+        {showCategory('security', 'lock', 'pin', 'passphrase', 'security', 'biometric', 'fingerprint', 'face', 'decoy', 'duress', 'wipe', 'screenshot', 'recents', 'blur') && (
         <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] overflow-hidden divide-y divide-[var(--shush-border)]">
           <div className="px-4 py-3 text-xs font-semibold text-[var(--shush-muted)]">
-            Unlock & Security
+            App Lock &amp; Security
           </div>
 
-          <div className="px-4 py-3.5 space-y-2.5">
+          {/* Master Optional App Lock Toggle */}
+          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
-              {settings.biometricPreference === 'face' ? (
-                <ShushFaceIdIcon className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
-              ) : (
-                <ShushFingerprintIcon className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
-              )}
-              <div className="min-w-0 flex-1">
-                <div className="text-sm font-medium">Quick unlock method</div>
+              <ShushLockIcon className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+              <div>
+                <div className="text-sm font-medium">Require App Lock</div>
                 <div className="text-xs text-[var(--shush-muted)]">
-                  {enrollingBiometric
-                    ? 'Waiting for phone security verification…'
-                    : deviceSecurityCaps?.nativeAndroid
-                      ? deviceSecurityCaps.biometricEnrolled
-                        ? deviceSecurityCaps.hasSealedKey
-                          ? 'Linked with Android BiometricPrompt & Keystore'
-                          : 'Tap Auto, Fingerprint, or Face ID to verify & link'
-                        : deviceSecurityCaps.deviceSecure
-                          ? 'Phone screen lock detected · enroll Fingerprint or Face in Android Settings'
-                          : 'No phone screen lock or biometrics set up yet'
-                      : 'Supports Fingerprint, Face Unlock, or 6-digit PIN'}
+                  {settings.appLockEnabled
+                    ? `Protected with ${settings.lockMode === 'passphrase' ? 'Passphrase' : '6-digit PIN'}${
+                        settings.fingerprintEnabled ? ' + Biometrics' : ''
+                      }`
+                    : 'Off — Shush opens immediately without a lock screen'}
                 </div>
               </div>
             </div>
-            <div className="grid grid-cols-4 gap-1.5 pl-8">
-              {biometricOptions.map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  disabled={enrollingBiometric}
-                  onClick={() => void handleSelectBiometricPref(opt.value)}
-                  className={`h-9 rounded-lg text-[11px] font-medium transition-colors disabled:opacity-60 ${
-                    settings.biometricPreference === opt.value
-                      ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
-                      : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-            {deviceSecurityCaps?.nativeAndroid && !deviceSecurityCaps.biometricEnrolled && (
-              <div className="pl-8 pt-1">
-                <button
-                  type="button"
-                  onClick={() => openNativeSecuritySettings()}
-                  className="h-9 px-3 rounded-lg bg-[var(--shush-accent-soft)] text-[var(--shush-accent)] text-xs font-semibold active:scale-95 transition-transform"
-                >
-                  Open Phone Security Settings
-                </button>
-              </div>
+            {renderToggle(
+              Boolean(settings.appLockEnabled),
+              () => {
+                setLockSetupMode(settings.lockMode || 'pin');
+                setLockSecret1('');
+                setLockSecret2('');
+                setLockSetupErr('');
+                setLockSetupOpen(settings.appLockEnabled ? 'disable' : 'enable');
+              },
+              'Require App Lock'
             )}
           </div>
 
-          <div className="px-4 py-3.5 space-y-3">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <LogOut className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
-                <div>
-                  <div className="text-sm font-medium">Lock when leaving app</div>
-                  <div className="text-xs text-[var(--shush-muted)]">
-                    Never locks while you&apos;re actively inside Shush
+          {settings.appLockEnabled && (
+            <>
+              <div className="px-4 py-3.5 space-y-2.5">
+                <div className="flex items-center gap-3">
+                  {settings.biometricPreference === 'face' ? (
+                    <ShushFaceIdIcon className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+                  ) : (
+                    <ShushFingerprintIcon className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium">Quick unlock method</div>
+                    <div className="text-xs text-[var(--shush-muted)]">
+                      {enrollingBiometric
+                        ? 'Waiting for phone security verification…'
+                        : deviceSecurityCaps?.nativeAndroid
+                          ? deviceSecurityCaps.biometricEnrolled
+                            ? deviceSecurityCaps.hasSealedKey
+                              ? 'Linked with Android BiometricPrompt & Keystore'
+                              : 'Tap Auto, Fingerprint, or Face ID to verify & link'
+                            : deviceSecurityCaps.deviceSecure
+                              ? 'Phone screen lock detected · enroll Fingerprint or Face in Android Settings'
+                              : 'No phone screen lock or biometrics set up yet'
+                          : 'Supports Fingerprint, Face Unlock, or PIN'}
+                    </div>
                   </div>
                 </div>
-              </div>
-              {renderToggle(
-                settings.lockOnLeave,
-                () => onUpdateSettings({ lockOnLeave: !settings.lockOnLeave }),
-                'Lock when leaving app'
-              )}
-            </div>
-
-            {settings.lockOnLeave && (
-              <div className="pl-8">
-                <div className="text-[11px] text-[var(--shush-muted)] mb-2">
-                  Lock delay after leaving
-                </div>
                 <div className="grid grid-cols-4 gap-1.5">
-                  {leaveDelayOptions.map((opt) => (
+                  {biometricOptions.map((opt) => (
                     <button
-                      key={opt.label}
+                      key={opt.value}
                       type="button"
-                      onClick={() => onUpdateSettings({ leaveLockDelaySeconds: opt.value })}
-                      className={`h-8 rounded-lg text-xs font-mono font-medium transition-colors ${
-                        settings.leaveLockDelaySeconds === opt.value
+                      disabled={enrollingBiometric}
+                      onClick={() => void handleSelectBiometricPref(opt.value)}
+                      className={`h-10 rounded-xl text-[11px] font-medium transition-colors disabled:opacity-60 ${
+                        settings.biometricPreference === opt.value
                           ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
                           : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
                       }`}
@@ -1017,17 +1752,148 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
                     </button>
                   ))}
                 </div>
+                {deviceSecurityCaps?.nativeAndroid && !deviceSecurityCaps.biometricEnrolled && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => openNativeSecuritySettings()}
+                      className="h-10 px-3.5 rounded-xl bg-[var(--shush-accent-soft)] text-[var(--shush-accent)] text-xs font-semibold active:scale-95 transition-transform"
+                    >
+                      Open Phone Security Settings
+                    </button>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+
+              <div className="px-4 py-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <LogOut className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+                    <div>
+                      <div className="text-sm font-medium">Lock when leaving app</div>
+                      <div className="text-xs text-[var(--shush-muted)]">
+                        Never locks while you&apos;re actively inside Shush
+                      </div>
+                    </div>
+                  </div>
+                  {renderToggle(
+                    settings.lockOnLeave,
+                    () => onUpdateSettings({ lockOnLeave: !settings.lockOnLeave }),
+                    'Lock when leaving app'
+                  )}
+                </div>
+
+                {settings.lockOnLeave && (
+                  <div>
+                    <div className="text-[11px] text-[var(--shush-muted)] mb-2">
+                      Lock delay after leaving
+                    </div>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {leaveDelayOptions.map((opt) => (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          onClick={() => onUpdateSettings({ leaveLockDelaySeconds: opt.value })}
+                          className={`h-10 rounded-xl text-xs font-mono font-medium transition-colors ${
+                            settings.leaveLockDelaySeconds === opt.value
+                              ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
+                              : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPinErr('');
+                  setPinModalOpen(true);
+                }}
+                className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left"
+              >
+                <div className="flex items-center gap-3">
+                  <KeyRound className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
+                  <div>
+                    <div className="text-sm font-medium">
+                      Change {settings.lockMode === 'passphrase' ? 'Passphrase' : 'PIN'}
+                    </div>
+                    <div className="text-xs text-[var(--shush-muted)]">
+                      Update your {settings.lockMode === 'passphrase' ? 'vault passphrase' : '6-digit PIN'}
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-[var(--shush-muted)]" />
+              </button>
+
+              {/* Decoy / Duress PIN */}
+              <button
+                type="button"
+                onClick={() => {
+                  setDecoyInput('');
+                  setDecoyErr('');
+                  setDecoyModalOpen(true);
+                }}
+                className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left"
+              >
+                <div className="flex items-center gap-3">
+                  <ShieldAlert className="w-5 h-5 text-amber-400 shrink-0" />
+                  <div>
+                    <div className="text-sm font-medium">Decoy / Duress PIN</div>
+                    <div className="text-xs text-[var(--shush-muted)]">
+                      {settings.hasDecoyPin
+                        ? 'Active — opens a clean empty vault without erasing your real chats'
+                        : 'Set an alternate PIN that opens an empty decoy workspace'}
+                    </div>
+                  </div>
+                </div>
+                <span className="text-xs font-semibold text-[var(--shush-accent)] shrink-0">
+                  {settings.hasDecoyPin ? 'Manage' : 'Set'}
+                </span>
+              </button>
+
+              {/* Auto-Wipe after failed attempts */}
+              <div className="px-4 py-3.5 space-y-2.5">
+                <div className="flex items-center gap-3">
+                  <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0" />
+                  <div>
+                    <div className="text-sm font-medium">Auto-wipe on failed unlocks</div>
+                    <div className="text-xs text-[var(--shush-muted)]">
+                      Progressive lockout always applies; optionally erase vault after repeated failures
+                    </div>
+                  </div>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {([0, 5, 10, 15] as const).map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => onUpdateSettings({ maxFailedUnlockAttempts: cnt })}
+                      className={`h-10 rounded-xl text-xs font-medium transition-colors ${
+                        (settings.maxFailedUnlockAttempts || 0) === cnt
+                          ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
+                          : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
+                      }`}
+                    >
+                      {cnt === 0 ? 'Off' : `${cnt} fails`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
 
           <div className="px-4 py-3.5 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <ShieldCheck className="w-5 h-5 text-[var(--shush-secondary)] shrink-0" />
               <div>
-                <div className="text-sm font-medium">Privacy screen</div>
+                <div className="text-sm font-medium">Block screenshots &amp; recents blur</div>
                 <div className="text-xs text-[var(--shush-muted)]">
-                  Blur chats immediately when switching apps
+                  Enables Android FLAG_SECURE &amp; blurs chats when switching apps
                 </div>
               </div>
             </div>
@@ -1037,28 +1903,11 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
               'Privacy screen'
             )}
           </div>
-
-          <button
-            type="button"
-            onClick={() => {
-              setPinErr('');
-              setPinModalOpen(true);
-            }}
-            className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left"
-          >
-            <div className="flex items-center gap-3">
-              <ShushLockIcon className="w-5 h-5 text-[var(--shush-accent)] shrink-0" />
-              <div>
-                <div className="text-sm font-medium">Change PIN</div>
-                <div className="text-xs text-[var(--shush-muted)]">
-                  Update your 6-digit backup PIN
-                </div>
-              </div>
-            </div>
-          </button>
         </section>
+        )}
 
         {/* Battery, Bandwidth & Media */}
+        {showCategory('media', 'battery', 'bandwidth', 'data', 'media', 'download', 'wifi', 'mobile', 'cellular', 'hd', 'haptic', 'ping', 'call') && (
         <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] overflow-hidden divide-y divide-[var(--shush-border)]">
           <div className="px-4 py-3 text-xs font-semibold text-[var(--shush-muted)]">
             Battery, Data & Media
@@ -1069,7 +1918,7 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
               <ShushBatteryLeafIcon className="w-5 h-5 text-[var(--shush-secondary)] shrink-0" />
               <div>
                 <div className="text-sm font-medium">Battery saver</div>
-                <div className="text-xs text-[var(--shush-muted)]">
+                <div className="text-xs text-[var(--shush-muted)] tabular-nums">
                   {powerNet.batteryLevel !== null
                     ? `Battery ${powerNet.batteryLevel}%${powerNet.batteryCharging ? ' (charging)' : ''} · ${
                         powerNet.effectiveBatterySaver ? 'Saving power now' : 'Auto-adapts when low'
@@ -1078,13 +1927,13 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
                 </div>
               </div>
             </div>
-            <div className="grid grid-cols-3 gap-1.5 pl-8">
+            <div className="grid grid-cols-3 gap-1.5">
               {autoSaverOptions.map((opt) => (
                 <button
                   key={opt.value}
                   type="button"
                   onClick={() => onUpdateSettings({ batterySaverMode: opt.value })}
-                  className={`h-8 rounded-lg text-xs font-medium transition-colors ${
+                  className={`h-10 rounded-xl text-xs font-medium transition-colors ${
                     settings.batterySaverMode === opt.value
                       ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
                       : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
@@ -1110,13 +1959,13 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
                 </div>
               </div>
             </div>
-            <div className="grid grid-cols-3 gap-1.5 pl-8">
+            <div className="grid grid-cols-3 gap-1.5">
               {autoSaverOptions.map((opt) => (
                 <button
                   key={opt.value}
                   type="button"
                   onClick={() => onUpdateSettings({ bandwidthSaverMode: opt.value })}
-                  className={`h-8 rounded-lg text-xs font-medium transition-colors ${
+                  className={`h-10 rounded-xl text-xs font-medium transition-colors ${
                     settings.bandwidthSaverMode === opt.value
                       ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
                       : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
@@ -1138,13 +1987,13 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
                 </div>
               </div>
             </div>
-            <div className="grid grid-cols-3 gap-1.5 pl-8">
+            <div className="grid grid-cols-3 gap-1.5">
               {downloadPrefOptions.map((opt) => (
                 <button
                   key={opt.value}
                   type="button"
                   onClick={() => onUpdateSettings({ mediaDownloadPreference: opt.value })}
-                  className={`h-8 rounded-lg text-[11px] font-medium transition-colors ${
+                  className={`h-10 rounded-xl text-xs font-medium transition-colors ${
                     settings.mediaDownloadPreference === opt.value
                       ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
                       : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
@@ -1223,23 +2072,101 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
               'Ping chime sound'
             )}
           </div>
+          {/* Separate Wi-Fi vs Mobile Data Auto-Download Rules */}
+          <div className="px-4 py-3.5 space-y-3">
+            <div className="text-sm font-medium">Auto-download media rules</div>
+            {(['wifi', 'cellular'] as const).map((net) => {
+              const rules = settings.autoDownloadRules?.[net] || {
+                photos: true,
+                audio: true,
+                videos: net === 'wifi',
+                files: net === 'wifi',
+              };
+              return (
+                <div key={net} className="space-y-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--shush-muted)]">
+                    {net === 'wifi' ? 'On Wi-Fi' : 'On Mobile Data'}
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {(['photos', 'audio', 'videos', 'files'] as const).map((kind) => (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() =>
+                          onUpdateSettings({
+                            autoDownloadRules: {
+                              wifi: settings.autoDownloadRules?.wifi || {
+                                photos: true,
+                                audio: true,
+                                videos: true,
+                                files: true,
+                              },
+                              cellular: settings.autoDownloadRules?.cellular || {
+                                photos: true,
+                                audio: true,
+                                videos: false,
+                                files: false,
+                              },
+                              [net]: {
+                                ...rules,
+                                [kind]: !rules[kind],
+                              },
+                            },
+                          })
+                        }
+                        className={`h-8 rounded-lg text-[11px] font-medium capitalize transition-colors ${
+                          rules[kind]
+                            ? 'bg-[var(--shush-accent-soft)] text-[var(--shush-accent)] border border-[var(--shush-accent)]/35 font-semibold'
+                            : 'bg-[var(--shush-bg)] text-[var(--shush-muted)] border border-[var(--shush-border)]'
+                        }`}
+                      >
+                        {kind}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </section>
+        )}
 
         {/* Device Storage & Permissions */}
+        {showCategory('device', 'device', 'storage', 'cache', 'network', 'usage', 'permission', 'camera', 'microphone', 'cleanup', 'reset', 'wipe', 'delete') && (
         <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] overflow-hidden divide-y divide-[var(--shush-border)]">
           <div className="px-4 py-3 text-xs font-semibold text-[var(--shush-muted)]">
-            Device & Storage
+            Device &amp; Storage
           </div>
 
-          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              hapticTick(8);
+              onOpenStorageManager();
+            }}
+            className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left"
+          >
             <div className="flex items-center gap-3">
               <HardDrive className="w-5 h-5 text-[var(--shush-secondary)] shrink-0" />
               <div>
-                <div className="text-sm font-medium">App media storage</div>
+                <div className="text-sm font-medium">Manage Storage &amp; Network Usage</div>
                 <div className="text-xs text-[var(--shush-muted)]">
                   {storageInfo
-                    ? `${formatStorageBytes(storageInfo.usageBytes)} used on device`
-                    : 'Stored locally on your phone'}
+                    ? `${formatStorageBytes(storageInfo.usageBytes)} used · per-chat cleanup & retention`
+                    : 'Per-chat media breakdown, large files & data counters'}
+                </div>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-[var(--shush-muted)] shrink-0" />
+          </button>
+
+          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <Trash2 className="w-5 h-5 text-[var(--shush-muted)] shrink-0" />
+              <div>
+                <div className="text-sm font-medium">Quick cache cleanup</div>
+                <div className="text-xs text-[var(--shush-muted)]">
+                  Clears temporary local media blobs safely
                 </div>
               </div>
             </div>
@@ -1306,8 +2233,10 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
             </button>
           </div>
         </section>
+        )}
 
         {/* Backup & Recovery */}
+        {showCategory('backup', 'backup', 'recovery', 'words', 'seed', 'google', 'drive', 'cloud', 'export', 'import', 'restore', 'schedule', 'auto') && (
         <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] overflow-hidden divide-y divide-[var(--shush-border)]">
           <div className="px-4 py-3 text-xs font-semibold text-[var(--shush-muted)]">
             Backup & Recovery
@@ -1477,6 +2406,43 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
                 )}
               </div>
             )}
+
+            {/* Scheduled Auto-Backup to Google Drive */}
+            <div className="pl-8 pt-2 border-t border-[var(--shush-border)]/70 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium">Scheduled Auto-Backup</span>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] text-[var(--shush-muted)]">Wi-Fi only</span>
+                  {renderToggle(
+                    settings.autoBackupWifiOnly !== false,
+                    () => onUpdateSettings({ autoBackupWifiOnly: settings.autoBackupWifiOnly === false }),
+                    'Auto-backup on Wi-Fi only'
+                  )}
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { label: 'Off', value: 'off' as AutoBackupSchedule },
+                    { label: 'Daily', value: 'daily' as AutoBackupSchedule },
+                    { label: 'Weekly', value: 'weekly' as AutoBackupSchedule },
+                  ]
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => onUpdateSettings({ autoBackupSchedule: opt.value })}
+                    className={`h-8 rounded-lg text-xs font-medium transition-colors ${
+                      (settings.autoBackupSchedule || 'off') === opt.value
+                        ? 'shush-brand-gradient text-[var(--shush-accent-fg)] font-semibold'
+                        : 'bg-[var(--shush-bg)] text-[var(--shush-muted)]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
 
           <button
@@ -1501,8 +2467,10 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
             </div>
           </button>
         </section>
+        )}
 
-        {/* Reset */}
+        {/* Reset (Scoped cleanly to Device & Reset category or Reset search) */}
+        {showCategory('device', 'reset', 'wipe', 'delete', 'device', 'clear') && (
         <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] p-4">
           {!wipeConfirm ? (
             <button
@@ -1537,6 +2505,7 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
             </div>
           )}
         </section>
+        )}
       </div>
 
       {/* Recovery Words Modal */}
@@ -1568,20 +2537,32 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
                 </button>
               </div>
 
-              {!seedUnlocked ? (
+              {!seedUnlocked && settings.appLockEnabled ? (
                 <form onSubmit={handleVerifySeedPin} className="space-y-3">
                   <p className="text-xs text-[var(--shush-muted)]">
-                    Enter your PIN to show your recovery words.
+                    Enter your {settings.lockMode === 'passphrase' ? 'passphrase' : 'PIN'} to show your recovery words.
                   </p>
                   <input
                     type="password"
-                    inputMode="numeric"
-                    maxLength={6}
+                    inputMode={settings.lockMode === 'passphrase' ? 'text' : 'numeric'}
+                    maxLength={settings.lockMode === 'passphrase' ? 64 : 6}
                     value={seedPinInput}
-                    onChange={(e) => setSeedPinInput(e.target.value.replace(/\D/g, ''))}
-                    placeholder="6-digit PIN"
+                    onChange={(e) =>
+                      setSeedPinInput(
+                        settings.lockMode === 'passphrase'
+                          ? e.target.value
+                          : e.target.value.replace(/\D/g, '')
+                      )
+                    }
+                    placeholder={
+                      settings.lockMode === 'passphrase' ? 'Enter passphrase' : '6-digit PIN'
+                    }
                     autoFocus
-                    className="w-full h-12 px-4 rounded-xl bg-[var(--shush-bg)] border border-[var(--shush-border)] font-mono text-center text-lg tracking-[0.4em] focus:outline-none focus:border-[var(--shush-accent)]"
+                    className={`w-full h-12 px-4 rounded-xl bg-[var(--shush-bg)] border border-[var(--shush-border)] font-mono focus:outline-none focus:border-[var(--shush-accent)] ${
+                      settings.lockMode === 'passphrase'
+                        ? 'text-sm'
+                        : 'text-center text-lg tracking-[0.4em]'
+                    }`}
                   />
                   {seedPinError && <p className="text-xs text-rose-400">{seedPinError}</p>}
                   <button
@@ -1720,7 +2701,7 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Change PIN Modal */}
+      {/* Change PIN / Passphrase Modal */}
       <AnimatePresence>
         {pinModalOpen && (
           <motion.div
@@ -1738,24 +2719,42 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
               className="w-full rounded-t-3xl bg-[var(--shush-surface)] border-t border-[var(--shush-border)] px-5 pt-3 pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
             >
               <div className="w-10 h-1.5 rounded-full bg-[var(--shush-border)] mx-auto mb-4" />
-              <div className="font-display font-bold text-base mb-3">Change PIN</div>
+              <div className="font-display font-bold text-base mb-3">
+                Change {settings.lockMode === 'passphrase' ? 'Passphrase' : 'PIN'}
+              </div>
               <form onSubmit={handleChangePinSubmit} className="space-y-3">
                 <input
                   type="password"
-                  inputMode="numeric"
-                  maxLength={6}
+                  inputMode={settings.lockMode === 'passphrase' ? 'text' : 'numeric'}
+                  maxLength={settings.lockMode === 'passphrase' ? 64 : 6}
                   value={oldPinVal}
-                  onChange={(e) => setOldPinVal(e.target.value.replace(/\D/g, ''))}
-                  placeholder="Current 6-digit PIN"
+                  onChange={(e) =>
+                    setOldPinVal(
+                      settings.lockMode === 'passphrase'
+                        ? e.target.value
+                        : e.target.value.replace(/\D/g, '')
+                    )
+                  }
+                  placeholder={
+                    settings.lockMode === 'passphrase' ? 'Current passphrase' : 'Current 6-digit PIN'
+                  }
                   className="w-full h-11 px-3.5 rounded-xl bg-[var(--shush-bg)] border border-[var(--shush-border)] font-mono text-sm"
                 />
                 <input
                   type="password"
-                  inputMode="numeric"
-                  maxLength={6}
+                  inputMode={settings.lockMode === 'passphrase' ? 'text' : 'numeric'}
+                  maxLength={settings.lockMode === 'passphrase' ? 64 : 6}
                   value={newPinVal}
-                  onChange={(e) => setNewPinVal(e.target.value.replace(/\D/g, ''))}
-                  placeholder="New 6-digit PIN"
+                  onChange={(e) =>
+                    setNewPinVal(
+                      settings.lockMode === 'passphrase'
+                        ? e.target.value
+                        : e.target.value.replace(/\D/g, '')
+                    )
+                  }
+                  placeholder={
+                    settings.lockMode === 'passphrase' ? 'New passphrase (6+ chars)' : 'New 6-digit PIN'
+                  }
                   className="w-full h-11 px-3.5 rounded-xl bg-[var(--shush-bg)] border border-[var(--shush-border)] font-mono text-sm"
                 />
                 {pinErr && <p className="text-xs text-rose-400">{pinErr}</p>}
@@ -1763,8 +2762,308 @@ export const VaultSettingsTab: React.FC<VaultSettingsTabProps> = ({
                   type="submit"
                   className="w-full h-11 rounded-xl shush-brand-gradient text-[var(--shush-accent-fg)] font-display font-semibold text-sm"
                 >
-                  Save New PIN
+                  Save New {settings.lockMode === 'passphrase' ? 'Passphrase' : 'PIN'}
                 </button>
+              </form>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Enable / Disable Optional App Lock Modal */}
+      <AnimatePresence>
+        {lockSetupOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => !lockSetupBusy && setLockSetupOpen(null)}
+            className="absolute inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-end"
+          >
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full rounded-t-3xl bg-[var(--shush-surface)] border-t border-[var(--shush-border)] px-5 pt-3 pb-[calc(1.5rem+env(safe-area-inset-bottom))] space-y-3"
+            >
+              <div className="w-10 h-1.5 rounded-full bg-[var(--shush-border)] mx-auto mb-2" />
+              <div className="flex items-center justify-between">
+                <h3 className="font-display font-bold text-base">
+                  {lockSetupOpen === 'enable' ? 'Set Up App Lock' : 'Turn Off App Lock'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setLockSetupOpen(null)}
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--shush-muted)]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {lockSetupOpen === 'enable' ? (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setLockSetupErr('');
+                    const s1 = lockSecret1.trim();
+                    const s2 = lockSecret2.trim();
+                    if (lockSetupMode === 'pin' && !/^\d{6}$/.test(s1)) {
+                      setLockSetupErr('Enter a 6-digit PIN.');
+                      return;
+                    }
+                    if (lockSetupMode === 'passphrase' && s1.length < 6) {
+                      setLockSetupErr('Use at least 6 characters.');
+                      return;
+                    }
+                    if (s1 !== s2) {
+                      setLockSetupErr('Entries did not match.');
+                      return;
+                    }
+                    setLockSetupBusy(true);
+                    try {
+                      const res = await onConfigureAppLock({
+                        enabled: true,
+                        lockMode: lockSetupMode,
+                        newSecret: s1,
+                      });
+                      if (!res.ok) setLockSetupErr(res.error || 'Could not enable App Lock.');
+                      else setLockSetupOpen(null);
+                    } finally {
+                      setLockSetupBusy(false);
+                    }
+                  }}
+                  className="space-y-3"
+                >
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--shush-bg)] border border-[var(--shush-border)]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLockSetupMode('pin');
+                        setLockSecret1('');
+                        setLockSecret2('');
+                        setLockSetupErr('');
+                      }}
+                      className={`h-8 rounded-lg text-xs font-semibold ${
+                        lockSetupMode === 'pin'
+                          ? 'bg-[var(--shush-accent)] text-[var(--shush-accent-fg)]'
+                          : 'text-[var(--shush-muted)]'
+                      }`}
+                    >
+                      6-Digit PIN
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLockSetupMode('passphrase');
+                        setLockSecret1('');
+                        setLockSecret2('');
+                        setLockSetupErr('');
+                      }}
+                      className={`h-8 rounded-lg text-xs font-semibold ${
+                        lockSetupMode === 'passphrase'
+                          ? 'bg-[var(--shush-accent)] text-[var(--shush-accent-fg)]'
+                          : 'text-[var(--shush-muted)]'
+                      }`}
+                    >
+                      Passphrase
+                    </button>
+                  </div>
+                  <input
+                    type="password"
+                    inputMode={lockSetupMode === 'pin' ? 'numeric' : 'text'}
+                    maxLength={lockSetupMode === 'pin' ? 6 : 64}
+                    value={lockSecret1}
+                    onChange={(e) =>
+                      setLockSecret1(
+                        lockSetupMode === 'pin' ? e.target.value.replace(/\D/g, '') : e.target.value
+                      )
+                    }
+                    placeholder={
+                      lockSetupMode === 'pin' ? 'Choose 6-digit PIN' : 'Choose passphrase (6+ chars)'
+                    }
+                    className="w-full h-11 px-3.5 rounded-xl bg-[var(--shush-bg)] border border-[var(--shush-border)] text-sm"
+                  />
+                  <input
+                    type="password"
+                    inputMode={lockSetupMode === 'pin' ? 'numeric' : 'text'}
+                    maxLength={lockSetupMode === 'pin' ? 6 : 64}
+                    value={lockSecret2}
+                    onChange={(e) =>
+                      setLockSecret2(
+                        lockSetupMode === 'pin' ? e.target.value.replace(/\D/g, '') : e.target.value
+                      )
+                    }
+                    placeholder="Confirm"
+                    className="w-full h-11 px-3.5 rounded-xl bg-[var(--shush-bg)] border border-[var(--shush-border)] text-sm"
+                  />
+                  {lockSetupErr && <p className="text-xs text-rose-400">{lockSetupErr}</p>}
+                  <button
+                    type="submit"
+                    disabled={lockSetupBusy}
+                    className="w-full h-11 rounded-xl shush-brand-gradient text-[var(--shush-accent-fg)] text-sm font-display font-semibold disabled:opacity-60"
+                  >
+                    {lockSetupBusy ? 'Enabling…' : 'Enable App Lock'}
+                  </button>
+                </form>
+              ) : (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setLockSetupErr('');
+                    setLockSetupBusy(true);
+                    try {
+                      const res = await onConfigureAppLock({
+                        enabled: false,
+                        currentSecret: lockSecret1.trim(),
+                      });
+                      if (!res.ok) setLockSetupErr(res.error || 'Incorrect PIN/passphrase.');
+                      else setLockSetupOpen(null);
+                    } finally {
+                      setLockSetupBusy(false);
+                    }
+                  }}
+                  className="space-y-3"
+                >
+                  <p className="text-xs text-[var(--shush-muted)]">
+                    Enter your current {settings.lockMode === 'passphrase' ? 'passphrase' : 'PIN'} to open Shush without a lock screen.
+                  </p>
+                  <input
+                    type="password"
+                    inputMode={settings.lockMode === 'passphrase' ? 'text' : 'numeric'}
+                    maxLength={settings.lockMode === 'passphrase' ? 64 : 6}
+                    value={lockSecret1}
+                    onChange={(e) =>
+                      setLockSecret1(
+                        settings.lockMode === 'passphrase'
+                          ? e.target.value
+                          : e.target.value.replace(/\D/g, '')
+                      )
+                    }
+                    placeholder={
+                      settings.lockMode === 'passphrase' ? 'Current passphrase' : 'Current 6-digit PIN'
+                    }
+                    className="w-full h-11 px-3.5 rounded-xl bg-[var(--shush-bg)] border border-[var(--shush-border)] text-sm"
+                  />
+                  {lockSetupErr && <p className="text-xs text-rose-400">{lockSetupErr}</p>}
+                  <button
+                    type="submit"
+                    disabled={lockSetupBusy}
+                    className="w-full h-11 rounded-xl bg-rose-500 text-white text-sm font-display font-semibold disabled:opacity-60"
+                  >
+                    {lockSetupBusy ? 'Updating…' : 'Disable App Lock'}
+                  </button>
+                </form>
+              )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Decoy / Duress PIN Modal */}
+      <AnimatePresence>
+        {decoyModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => !decoyBusy && setDecoyModalOpen(false)}
+            className="absolute inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-end"
+          >
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full rounded-t-3xl bg-[var(--shush-surface)] border-t border-[var(--shush-border)] px-5 pt-3 pb-[calc(1.5rem+env(safe-area-inset-bottom))] space-y-3"
+            >
+              <div className="w-10 h-1.5 rounded-full bg-[var(--shush-border)] mx-auto mb-2" />
+              <div className="flex items-center justify-between">
+                <h3 className="font-display font-bold text-base">Decoy / Duress PIN</h3>
+                <button
+                  type="button"
+                  onClick={() => setDecoyModalOpen(false)}
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--shush-muted)]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-xs text-[var(--shush-muted)] leading-relaxed">
+                Entering this alternate secret on the lock screen opens a clean empty Shush workspace while keeping your real encrypted vault hidden and untouched.
+              </p>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setDecoyErr('');
+                  const val = decoyInput.trim();
+                  if ((settings.lockMode || 'pin') === 'pin' && !/^\d{6}$/.test(val)) {
+                    setDecoyErr('Decoy PIN must be 6 digits.');
+                    return;
+                  }
+                  if ((settings.lockMode || 'pin') === 'passphrase' && val.length < 6) {
+                    setDecoyErr('Decoy passphrase must be at least 6 characters.');
+                    return;
+                  }
+                  if (val === currentPin) {
+                    setDecoyErr('Decoy must be different from your real PIN/passphrase.');
+                    return;
+                  }
+                  setDecoyBusy(true);
+                  try {
+                    const res = await onConfigureDecoyPin(val);
+                    if (!res.ok) setDecoyErr(res.error || 'Could not save decoy PIN.');
+                    else setDecoyModalOpen(false);
+                  } finally {
+                    setDecoyBusy(false);
+                  }
+                }}
+                className="space-y-3"
+              >
+                <input
+                  type="password"
+                  inputMode={settings.lockMode === 'passphrase' ? 'text' : 'numeric'}
+                  maxLength={settings.lockMode === 'passphrase' ? 64 : 6}
+                  value={decoyInput}
+                  onChange={(e) =>
+                    setDecoyInput(
+                      settings.lockMode === 'passphrase'
+                        ? e.target.value
+                        : e.target.value.replace(/\D/g, '')
+                    )
+                  }
+                  placeholder={
+                    settings.lockMode === 'passphrase' ? 'Decoy passphrase' : '6-digit Decoy PIN'
+                  }
+                  className="w-full h-11 px-3.5 rounded-xl bg-[var(--shush-bg)] border border-[var(--shush-border)] text-sm"
+                />
+                {decoyErr && <p className="text-xs text-rose-400">{decoyErr}</p>}
+                <div className="flex gap-2">
+                  <button
+                    type="submit"
+                    disabled={decoyBusy}
+                    className="flex-1 h-11 rounded-xl shush-brand-gradient text-[var(--shush-accent-fg)] text-xs font-semibold"
+                  >
+                    {decoyBusy ? 'Saving…' : 'Save Decoy PIN'}
+                  </button>
+                  {settings.hasDecoyPin && (
+                    <button
+                      type="button"
+                      disabled={decoyBusy}
+                      onClick={async () => {
+                        setDecoyBusy(true);
+                        try {
+                          await onConfigureDecoyPin(null);
+                          setDecoyModalOpen(false);
+                        } finally {
+                          setDecoyBusy(false);
+                        }
+                      }}
+                      className="h-11 px-4 rounded-xl bg-rose-500/15 text-rose-400 text-xs font-semibold"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
               </form>
             </motion.div>
           </motion.div>

@@ -1,10 +1,20 @@
 import type {
+  ContactCardData,
   DeliveryStatus,
+  DisappearingTimerSec,
+  LocationData,
   MessageType,
   MomentLifetime,
+  MomentMediaKind,
+  NotificationPrivacyMode,
+  NotificationToneId,
   PingKind,
+  PollData,
+  QuietHoursConfig,
   SketchStroke,
   StickerPack,
+  VibratePatternId,
+  VideoNoteData,
   WatchTogetherEvent,
 } from '../types/shush';
 import { sha256Hex } from '../crypto/vault';
@@ -138,18 +148,46 @@ export interface DecryptedPeerWireMessage {
   gifUrl?: string;
   stickerDataUrl?: string;
   sharedPack?: StickerPack;
+  // Zero-server P2P file transfer manifest fields
+  transferId?: string;
+  transferMode?: 'p2p' | 'blob';
+  totalChunks?: number;
+  sha256?: string;
+  // Extended E2E in-chat messaging & sync actions
+  wireAction?: 'message' | 'edit' | 'poll-vote' | 'view-once-opened' | 'disappearing-timer';
+  targetMessageId?: string;
+  editedText?: string;
+  editedAt?: number;
+  poll?: PollData;
+  pollOptionIds?: string[];
+  location?: LocationData;
+  contactCard?: ContactCardData;
+  videoNote?: VideoNoteData;
+  voiceTranscript?: string;
+  viewOnce?: boolean;
+  albumGroupId?: string;
+  silent?: boolean;
+  expiresAt?: number;
+  disappearingTimerSec?: DisappearingTimerSec;
 }
 
 export interface DecryptedProfilePayload {
   displayName: string;
   handle: string;
   avatarDataUrl?: string;
+  bio?: string;
+  statusEmoji?: string;
   updatedAt: number;
 }
 
 export interface DecryptedMomentPayload {
   momentId: string;
+  mediaKind?: MomentMediaKind;
   imageDataUrl: string;
+  videoDataUrl?: string;
+  textBg?: string;
+  textFont?: string;
+  textContent?: string;
   caption?: string;
   createdAt: number;
   expiresAt: number;
@@ -189,7 +227,9 @@ type TransportListenerMap = {
   momentReact: (react: IncomingMomentReaction) => void;
   receipt: (rcpt: IncomingReceipt) => void;
   signal: (sig: IncomingSignal) => void;
+  p2pFileSignal: (fromRendezvousId: string, signal: Record<string, unknown>) => void;
   callMedia: (msg: { fromRendezvousId: string; frame: Record<string, unknown> }) => void;
+  callMediaBinary: (msg: { fromRendezvousId: string; packet: Uint8Array }) => void;
   pingTap: (ping: IncomingPingTap) => void;
   sketchEvent: (ev: IncomingSketchEvent) => void;
   watchSync: (sync: IncomingWatchSync) => void;
@@ -253,12 +293,111 @@ export function playGentlePingChime(kind: PingKind = 'ping') {
   }
 }
 
+export function playNotificationTone(tone: NotificationToneId = 'chime') {
+  if (tone === 'silent') return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    if (tone === 'bamboo') {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(440, now);
+      osc.frequency.exponentialRampToValueAtTime(587.33, now + 0.09);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.14, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.24);
+    } else if (tone === 'bell') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(987.77, now);
+      osc.frequency.exponentialRampToValueAtTime(1318.51, now + 0.14);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.11, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.45);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.48);
+    } else if (tone === 'pulse') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(523.25, now);
+      osc.frequency.setValueAtTime(659.25, now + 0.1);
+      osc.frequency.setValueAtTime(783.99, now + 0.2);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.12, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.36);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.38);
+    } else {
+      // 'chime'
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(587.33, now);
+      osc.frequency.exponentialRampToValueAtTime(880, now + 0.12);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.11, now + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.32);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.35);
+    }
+    osc.onended = () => {
+      void ctx.close().catch(() => {});
+    };
+  } catch {
+    // Ignore autoplay errors
+  }
+}
+
+export function playCustomVibrate(pattern: VibratePatternId = 'default') {
+  if (pattern === 'off') return;
+  if (pattern === 'short') hapticTick(18);
+  else if (pattern === 'double') hapticTick([25, 65, 25]);
+  else hapticTick([16, 40, 16]);
+}
+
+export function isQuietHoursActive(config?: QuietHoursConfig, now = new Date()): boolean {
+  if (!config?.enabled) return false;
+  const hour = now.getHours();
+  const { startHour, endHour } = config;
+  if (startHour === endHour) return true;
+  if (startHour < endHour) {
+    return hour >= startHour && hour < endHour;
+  }
+  return hour >= startHour || hour < endHour;
+}
+
+export function formatNotificationByPrivacy(
+  senderName: string,
+  messageBody: string,
+  privacy: NotificationPrivacyMode = 'full'
+): { title: string; body: string } {
+  if (privacy === 'hidden') {
+    return { title: 'Shush', body: 'New encrypted message' };
+  }
+  if (privacy === 'name-only') {
+    return { title: senderName, body: 'New message' };
+  }
+  return { title: senderName, body: messageBody };
+}
+
 // Show OS/Browser notification with custom monochrome Shush notification icon (prefers ServiceWorkerRegistration for Android/PWA background reliability)
 export function showShushNotification(
   title: string,
   body: string,
   tag?: string,
-  opts?: { requireInteraction?: boolean }
+  opts?: { requireInteraction?: boolean; silent?: boolean }
 ) {
   try {
     if (typeof window === 'undefined' || !('Notification' in window)) return;
@@ -268,7 +407,7 @@ export function showShushNotification(
       tag: tag || 'shush-alert',
       icon: '/shush-notification-icon.svg',
       badge: '/shush-notification-icon.svg',
-      silent: false,
+      silent: Boolean(opts?.silent),
       requireInteraction: Boolean(opts?.requireInteraction),
       data: { url: '/' },
     };
@@ -294,7 +433,9 @@ export function showShushNotification(
 
 export function clearShushNotifications(tag?: string) {
   try {
-    getShushAndroidBridge()?.clearNotifications?.();
+    if (!tag || tag.startsWith('incoming-call-') || tag.startsWith('msg-')) {
+      getShushAndroidBridge()?.clearNotifications?.();
+    }
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       void navigator.serviceWorker.ready
         .then((reg) => reg.getNotifications(tag ? { tag } : undefined))
@@ -625,6 +766,7 @@ export class ShushTransportClient {
 
     try {
       const ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
       this.ws = ws;
 
       ws.onopen = () => {
@@ -651,6 +793,14 @@ export class ShushTransportClient {
       };
 
       ws.onmessage = (event) => {
+        if (event.data instanceof ArrayBuffer) {
+          this.dispatchIncomingBinaryFrame(new Uint8Array(event.data));
+          return;
+        }
+        if (event.data instanceof Blob) {
+          void event.data.arrayBuffer().then((ab) => this.dispatchIncomingBinaryFrame(new Uint8Array(ab)));
+          return;
+        }
         try {
           const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
           this.dispatchIncomingFrame(msg);
@@ -983,6 +1133,8 @@ export class ShushTransportClient {
       if (sigId && !this.rememberFrameId(`sig:${sigId}`)) return;
       if (sig.channelType === 'datachannel') {
         void this.handleDataChannelSignal(from, sig);
+      } else if (sig.channelType === 'p2p-file') {
+        this.listeners.p2pFileSignal?.(from, sig);
       } else {
         this.listeners.signal?.({
           fromRendezvousId: from,
@@ -1627,6 +1779,45 @@ export class ShushTransportClient {
     });
   }
 
+  private dispatchIncomingBinaryFrame(bytes: Uint8Array) {
+    if (bytes.byteLength <= 12 || bytes[0] !== 0x53 || bytes[1] !== 0x01) return;
+    const senderLen = bytes[2];
+    const headerEnd = 11 + senderLen;
+    if (senderLen === 0 || headerEnd > bytes.byteLength) return;
+    const fromRendezvousId = new TextDecoder().decode(bytes.subarray(11, headerEnd));
+    if (!fromRendezvousId || fromRendezvousId === this.rendezvousId) return;
+    this.listeners.callMediaBinary?.({ fromRendezvousId, packet: bytes });
+  }
+
+  public getWsBufferedAmount(): number {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return this.ws.bufferedAmount;
+    }
+    return 0;
+  }
+
+  public isWsRelayOpen(): boolean {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
+  /**
+   * Sends a compact zero-Base64 binary call:media frame directly over the WebSocket relay.
+   * Returns true if sent over binary WS, false if caller should fall back to JSON/MQTT framing.
+   */
+  public sendCallMediaBinaryFrame(targetRendezvousId: string, packet: Uint8Array): boolean {
+    if (!targetRendezvousId || !this.rendezvousId) return false;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (this.ws.bufferedAmount > 384_000) {
+        return true; // Drop video/excess frame cleanly under congestion rather than stalling audio
+      }
+      const copy = new Uint8Array(packet.byteLength);
+      copy.set(packet);
+      this.ws.send(copy.buffer);
+      return true;
+    }
+    return false;
+  }
+
   public sendCallMediaFrame(targetRendezvousId: string, frame: Record<string, unknown>) {
     if (!targetRendezvousId || !this.rendezvousId) return;
     const wireFrame: Record<string, unknown> = {
@@ -1710,6 +1901,10 @@ export class ShushTransportClient {
           mimeType,
         });
         if (!sent) return { ok: false, chunkCount: totalChunks };
+        // Respect public MQTT broker burst limits (~8 msg/s) so chunks are never silently dropped
+        if (i + 1 < totalChunks) {
+          await new Promise((r) => setTimeout(r, 130));
+        }
       }
       return { ok: true, chunkCount: totalChunks };
     } catch {

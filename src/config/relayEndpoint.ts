@@ -4,7 +4,9 @@
 //   automatically connects over Wi-Fi / 4G / 5G to the live Shush relay server.
 
 const DEFAULT_SHUSH_RELAY_ORIGIN =
-  (import.meta.env.VITE_SHUSH_RELAY_URL as string | undefined)?.trim().replace(/\/+$/, '') ||
+  ((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_SHUSH_RELAY_URL)
+    ?.trim()
+    .replace(/\/+$/, '') ||
   'https://ais-pre-6hx6uqspvqh4muka3v7hge-573045622817.asia-east1.run.app';
 
 export function isNativeCapacitorRuntime(): boolean {
@@ -98,6 +100,16 @@ export interface ShushAndroidBridge {
   clearNotifications?: () => void;
   setCallAudioMode?: (inCall: boolean, speakerOn: boolean) => void;
   saveFileToDownloads?: (dataUrl: string, fileName: string, mimeType: string) => boolean;
+  beginNativeFileSave?: (transferId: string, fileName: string, mimeType: string) => boolean;
+  appendNativeFileChunk?: (transferId: string, base64Chunk: string) => boolean;
+  finishNativeFileSave?: (transferId: string) => boolean;
+  abortNativeFileSave?: (transferId: string) => void;
+  // Native Android integrations: notification privacy/quiet hours, quick-reply, media share, shortcuts, icon disguise
+  syncNotificationPrefs?: (prefsJson: string) => void;
+  pinContactShortcut?: (contactId: string, displayName: string, handle: string, avatarBase64?: string) => boolean;
+  setAppIconDisguise?: (disguiseId: string) => boolean;
+  consumePendingSharePayload?: () => string;
+  consumePendingNotificationAction?: () => string;
 }
 
 export function getShushAndroidBridge(): ShushAndroidBridge | null {

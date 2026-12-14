@@ -2,6 +2,7 @@ import type {
   ActiveCallSession,
   CallEndReason,
   CallNetworkQuality,
+  CallQualityPreset,
 } from '../types/shush';
 import { apiUrl, getShushAndroidBridge } from '../config/relayEndpoint';
 import {
@@ -12,7 +13,11 @@ import {
   type IncomingSignal,
 } from './transportClient';
 import { callTones } from './callTones';
-import { RelayMediaBridge, type RelayMediaFramePayload } from './relayMediaBridge';
+import {
+  RelayMediaBridge,
+  unpackBinaryRelayFrame,
+  type RelayMediaFramePayload,
+} from './relayMediaBridge';
 
 const DEFAULT_CALL_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.cloudflare.com:3478' },
@@ -65,7 +70,7 @@ export async function getCallIceServers(forceRefresh = false): Promise<RTCIceSer
   return fallback;
 }
 
-function preferOpusFecSdp(sdp?: string, lowBitrate = false): string | undefined {
+function preferOpusFecSdp(sdp?: string, lowBitrate = false, hdBoost = false): string | undefined {
   if (!sdp) return sdp;
   const lineSep = sdp.includes('\r\n') ? '\r\n' : '\n';
   const lines = sdp.split(lineSep);
@@ -78,7 +83,7 @@ function preferOpusFecSdp(sdp?: string, lowBitrate = false): string | undefined 
     }
   }
   if (!opusPt) return sdp;
-  const targetBitrate = lowBitrate ? 18000 : 32000;
+  const targetBitrate = lowBitrate ? 20000 : hdBoost ? 64000 : 48000;
   const fmtpPrefix = `a=fmtp:${opusPt} `;
   let foundFmtp = false;
   const updated = lines.map((line) => {
@@ -88,6 +93,7 @@ function preferOpusFecSdp(sdp?: string, lowBitrate = false): string | undefined 
     if (!/useinbandfec=1/i.test(out)) out += ';useinbandfec=1';
     if (!/usedtx=1/i.test(out)) out += ';usedtx=1';
     if (!/minptime=/i.test(out)) out += ';minptime=10';
+    if (!/cbr=/i.test(out)) out += ';cbr=0';
     if (/maxaveragebitrate=\d+/i.test(out)) {
       out = out.replace(/maxaveragebitrate=\d+/i, `maxaveragebitrate=${targetBitrate}`);
     } else {
@@ -101,19 +107,64 @@ function preferOpusFecSdp(sdp?: string, lowBitrate = false): string | undefined 
       updated.splice(
         rtpmapIdx + 1,
         0,
-        `${fmtpPrefix}minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=${targetBitrate}`
+        `${fmtpPrefix}minptime=10;useinbandfec=1;usedtx=1;cbr=0;maxaveragebitrate=${targetBitrate}`
       );
     }
   }
   return updated.join(lineSep);
 }
 
+function applyPreferredCodecs(pc: RTCPeerConnection): void {
+  try {
+    if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpSender.getCapabilities !== 'function') {
+      return;
+    }
+    const videoCaps = RTCRtpSender.getCapabilities('video');
+    const audioCaps = RTCRtpSender.getCapabilities('audio');
+
+    for (const transceiver of pc.getTransceivers()) {
+      if (typeof transceiver.setCodecPreferences !== 'function') continue;
+      const kind = transceiver.sender.track?.kind || transceiver.receiver.track?.kind;
+      if (kind === 'video' && videoCaps?.codecs?.length) {
+        // Prioritize hardware-accelerated H.264 & crisp VP9 ahead of VP8
+        const ranked = [...videoCaps.codecs].sort((a, b) => {
+          const score = (mime: string) => {
+            const m = mime.toLowerCase();
+            if (m === 'video/h264') return 0;
+            if (m === 'video/vp9') return 1;
+            if (m === 'video/vp8') return 2;
+            if (m === 'video/av1') return 3;
+            return 10;
+          };
+          return score(a.mimeType) - score(b.mimeType);
+        });
+        transceiver.setCodecPreferences(ranked);
+      } else if (kind === 'audio' && audioCaps?.codecs?.length) {
+        // Prefer RED (redundant audio) + Opus 48kHz for packet-loss resilience
+        const ranked = [...audioCaps.codecs].sort((a, b) => {
+          const score = (mime: string) => {
+            const m = mime.toLowerCase();
+            if (m === 'audio/red') return 0;
+            if (m === 'audio/opus') return 1;
+            return 10;
+          };
+          return score(a.mimeType) - score(b.mimeType);
+        });
+        transceiver.setCodecPreferences(ranked);
+      }
+    }
+  } catch {
+    // Ignore browsers that restrict setCodecPreferences
+  }
+}
+
 async function setLocalDescriptionSafe(
   pc: RTCPeerConnection,
   desc: RTCSessionDescriptionInit,
-  lowData: boolean
+  lowData: boolean,
+  hdBoost = false
 ): Promise<void> {
-  const tuned = preferOpusFecSdp(desc.sdp, lowData);
+  const tuned = preferOpusFecSdp(desc.sdp, lowData, hdBoost);
   try {
     await pc.setLocalDescription({ type: desc.type, sdp: tuned });
   } catch {
@@ -125,7 +176,8 @@ async function setLocalDescriptionSafe(
 async function configureMediaSenders(
   pc: RTCPeerConnection,
   lowBitrate: boolean,
-  targetVideoBitrate?: number
+  targetVideoBitrate?: number,
+  opts?: { scaleDownBy?: number; maxFramerate?: number; hdBoost?: boolean }
 ): Promise<void> {
   for (const sender of pc.getSenders()) {
     if (!sender.track) continue;
@@ -138,7 +190,7 @@ async function configureMediaSenders(
         if (!params.encodings || params.encodings.length === 0) {
           params.encodings = [{}];
         }
-        params.encodings[0].maxBitrate = lowBitrate ? 18_000 : 32_000;
+        params.encodings[0].maxBitrate = lowBitrate ? 20_000 : opts?.hdBoost ? 64_000 : 48_000;
         (params.encodings[0] as RTCRtpEncodingParameters & { networkPriority?: string }).networkPriority =
           'high';
         await sender.setParameters(params);
@@ -150,7 +202,14 @@ async function configureMediaSenders(
         if (!params.encodings || params.encodings.length === 0) {
           params.encodings = [{}];
         }
-        params.encodings[0].maxBitrate = targetVideoBitrate ?? (lowBitrate ? 420_000 : 1_150_000);
+        params.encodings[0].maxBitrate =
+          targetVideoBitrate ?? (lowBitrate ? 420_000 : opts?.hdBoost ? 1_850_000 : 1_250_000);
+        if (typeof opts?.scaleDownBy === 'number') {
+          params.encodings[0].scaleResolutionDownBy = Math.max(1, opts.scaleDownBy);
+        }
+        if (typeof opts?.maxFramerate === 'number') {
+          params.encodings[0].maxFramerate = opts.maxFramerate;
+        }
         (params as RTCRtpSendParameters & { degradationPreference?: string }).degradationPreference =
           'maintain-framerate';
         await sender.setParameters(params);
@@ -183,6 +242,7 @@ export interface CallEngineContext {
     durationSec: number;
     timestamp: number;
   }) => void;
+  onCallBytesDelta?: (deltaBytes: number) => void;
   onNotify: (message: string) => void;
 }
 
@@ -245,10 +305,12 @@ export class ShushCallEngine {
   private endDismissTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Quality & liveness tracking
-  private lastPacketStats: { lost: number; received: number; bytesReceived: number } | null = null;
+  private lastPacketStats: { lost: number; received: number; bytesReceived: number; totalBytes: number } | null = null;
   private consecutivePoorIntervals = 0;
   private consecutiveGoodIntervals = 0;
-  private currentVideoBitrateCap = 1_150_000;
+  private currentVideoBitrateCap = 1_250_000;
+  private currentScaleDownBy = 1.0;
+  private qualityPreset: CallQualityPreset = 'auto';
   private lastPeerHeartbeatAt = 0;
   private lastInboundBytesAt = 0;
   private hasPlayedConnectedChime = false;
@@ -454,11 +516,13 @@ export class ShushCallEngine {
     wantVideo: boolean,
     facingMode: 'user' | 'environment' = 'user'
   ): Promise<{ stream: MediaStream; audioOnlyFallback: boolean }> {
-    const lowData = this.ctx?.isLowDataMode() || false;
+    const lowData = this.qualityPreset === 'saver' || (this.qualityPreset === 'auto' && Boolean(this.ctx?.isLowDataMode()));
     const audioConstraints: MediaTrackConstraints = {
       echoCancellation: true,
       noiseSuppression: true,
       autoGainControl: true,
+      channelCount: { ideal: 1 },
+      sampleRate: { ideal: 48000 },
     };
     const videoConstraints: MediaTrackConstraints = lowData
       ? {
@@ -628,10 +692,30 @@ export class ShushCallEngine {
       connectedAt,
       startedAt: connectedAt,
       reconnectAttempt: 0,
+      transportMode: viaRelay ? 'relay' : 'webrtc',
+      qualityPreset: this.qualityPreset,
       networkQuality: viaRelay ? 'good' : this.session.networkQuality || 'good',
     });
     this.sendMediaState();
     this.startQualityAndHeartbeatLoops(callId, peerId);
+  }
+
+  public setQualityPreset(preset: CallQualityPreset): void {
+    this.qualityPreset = preset;
+    if (this.session) {
+      this.updateSession({ qualityPreset: preset });
+    }
+    const lowData = preset === 'saver' || (preset === 'auto' && Boolean(this.ctx?.isLowDataMode()));
+    const hdBoost = preset === 'hd';
+    this.currentVideoBitrateCap = lowData ? 420_000 : hdBoost ? 1_850_000 : 1_250_000;
+    this.currentScaleDownBy = lowData ? 1.5 : 1.0;
+    if (this.pc) {
+      void configureMediaSenders(this.pc, lowData, this.currentVideoBitrateCap, {
+        scaleDownBy: this.currentScaleDownBy,
+        maxFramerate: lowData ? 20 : 30,
+        hdBoost,
+      });
+    }
   }
 
   private async engageRelayFallback(
@@ -656,6 +740,9 @@ export class ShushCallEngine {
         isVideoEnabled: () =>
           Boolean(this.session?.isVideoEnabled && !this.session?.voiceFirstFallback),
         isSpeakerOn: () => Boolean(this.session?.isSpeakerOn),
+        getQualityPreset: () => this.qualityPreset,
+        getWsBufferedAmount: () => transportClient.getWsBufferedAmount(),
+        onSendBinaryFrame: (packet) => transportClient.sendCallMediaBinaryFrame(peerId, packet),
         onSendFrame: (frame) => {
           transportClient.sendCallMediaFrame(
             peerId,
@@ -694,7 +781,28 @@ export class ShushCallEngine {
   }
 
   /**
-   * Handles incoming encrypted real-time media frames when Relay Fallback Mode is active.
+   * Handles incoming compact binary encrypted real-time media packets over WebSocket.
+   */
+  public handleIncomingBinaryMediaPacket(fromRendezvousId: string, packet: Uint8Array): void {
+    const current = this.session;
+    if (!current || current.state === 'ended' || current.peerRendezvousId !== fromRendezvousId) {
+      return;
+    }
+    const parsed = unpackBinaryRelayFrame(packet);
+    if (!parsed || parsed.callId !== current.callId) return;
+    if (this.webrtcConnected) return;
+
+    if (!this.relayBridge) {
+      void this.engageRelayFallback(current.callId, fromRendezvousId, false).then(() => {
+        void this.relayBridge?.handleIncomingBinaryPacket(packet);
+      });
+      return;
+    }
+    void this.relayBridge.handleIncomingBinaryPacket(packet);
+  }
+
+  /**
+   * Handles incoming JSON encrypted real-time media frames (MQTT / legacy fallback).
    */
   public handleIncomingMediaFrame(
     fromRendezvousId: string,
@@ -805,6 +913,7 @@ export class ShushCallEngine {
           callId,
           mode: this.session.mode,
           videoEnabled: this.session.isVideoEnabled,
+          sentAt: Date.now(),
         },
         {
           mode: this.session.mode,
@@ -918,6 +1027,7 @@ export class ShushCallEngine {
     const current = this.session;
     if (!current) return;
     if (current.direction === 'incoming' && current.state === 'ringing') {
+      clearShushNotifications(`incoming-call-${current.contactId}`);
       transportClient.sendCallSignal(
         current.peerRendezvousId,
         { callEvent: 'decline', callId: current.callId },
@@ -1628,9 +1738,18 @@ export class ShushCallEngine {
       }
     }
 
-    const lowData = this.ctx?.isLowDataMode() || false;
-    this.currentVideoBitrateCap = lowData ? 420_000 : 1_150_000;
-    void configureMediaSenders(pc, lowData, this.currentVideoBitrateCap);
+    const lowData =
+      this.qualityPreset === 'saver' ||
+      (this.qualityPreset === 'auto' && Boolean(this.ctx?.isLowDataMode()));
+    const hdBoost = this.qualityPreset === 'hd';
+    applyPreferredCodecs(pc);
+    this.currentVideoBitrateCap = lowData ? 420_000 : hdBoost ? 1_850_000 : 1_250_000;
+    this.currentScaleDownBy = lowData ? 1.5 : 1.0;
+    void configureMediaSenders(pc, lowData, this.currentVideoBitrateCap, {
+      scaleDownBy: this.currentScaleDownBy,
+      maxFramerate: lowData ? 20 : 30,
+      hdBoost,
+    });
 
     pc.ontrack = (ev) => {
       if (this.pc !== pc) return;
@@ -2023,13 +2142,20 @@ export class ShushCallEngine {
         let packetsLost = 0;
         let packetsReceived = 0;
         let bytesReceived = 0;
+        let totalCallBytes = 0;
         let rttMs = 0;
 
         stats.forEach((report) => {
-          if (report.type === 'inbound-rtp' && report.kind === 'audio') {
-            packetsLost += Number(report.packetsLost || 0);
-            packetsReceived += Number(report.packetsReceived || 0);
-            bytesReceived += Number(report.bytesReceived || 0);
+          if (report.type === 'inbound-rtp') {
+            const rx = Number(report.bytesReceived || 0);
+            totalCallBytes += rx;
+            if (report.kind === 'audio') {
+              packetsLost += Number(report.packetsLost || 0);
+              packetsReceived += Number(report.packetsReceived || 0);
+              bytesReceived += rx;
+            }
+          } else if (report.type === 'outbound-rtp') {
+            totalCallBytes += Number(report.bytesSent || 0);
           }
           if (report.type === 'candidate-pair' && report.state === 'succeeded') {
             const candidateRtt = Number(report.currentRoundTripTime || 0) * 1000;
@@ -2042,12 +2168,21 @@ export class ShushCallEngine {
           if (bytesReceived > this.lastPacketStats.bytesReceived) {
             this.lastInboundBytesAt = Date.now();
           }
+          const deltaBytes = Math.max(0, totalCallBytes - this.lastPacketStats.totalBytes);
+          if (deltaBytes > 0) {
+            this.ctx?.onCallBytesDelta?.(deltaBytes);
+          }
           const dLost = Math.max(0, packetsLost - this.lastPacketStats.lost);
           const dRecv = Math.max(0, packetsReceived - this.lastPacketStats.received);
           const total = dLost + dRecv;
           if (total > 6) lossRatio = dLost / total;
         }
-        this.lastPacketStats = { lost: packetsLost, received: packetsReceived, bytesReceived };
+        this.lastPacketStats = {
+          lost: packetsLost,
+          received: packetsReceived,
+          bytesReceived,
+          totalBytes: totalCallBytes,
+        };
 
         let quality: CallNetworkQuality = 'excellent';
         if (current.state === 'reconnecting' || lossRatio > 0.12 || rttMs > 550) {
@@ -2063,14 +2198,21 @@ export class ShushCallEngine {
         }
 
         if (current.mode === 'video' && current.state === 'connected') {
-          const lowData = this.ctx?.isLowDataMode() || false;
-          const maxCap = lowData ? 420_000 : 1_150_000;
+          const lowData =
+            this.qualityPreset === 'saver' ||
+            (this.qualityPreset === 'auto' && Boolean(this.ctx?.isLowDataMode()));
+          const hdBoost = this.qualityPreset === 'hd';
+          const maxCap = lowData ? 420_000 : hdBoost ? 1_850_000 : 1_250_000;
 
           if (quality === 'poor') {
             this.consecutivePoorIntervals++;
             this.consecutiveGoodIntervals = 0;
-            this.currentVideoBitrateCap = Math.max(140_000, Math.round(this.currentVideoBitrateCap * 0.55));
-            await configureMediaSenders(pc, true, this.currentVideoBitrateCap);
+            this.currentVideoBitrateCap = Math.max(150_000, Math.round(this.currentVideoBitrateCap * 0.58));
+            this.currentScaleDownBy = Math.min(2.2, this.currentScaleDownBy + 0.45);
+            await configureMediaSenders(pc, true, this.currentVideoBitrateCap, {
+              scaleDownBy: this.currentScaleDownBy,
+              maxFramerate: 15,
+            });
 
             if (this.consecutivePoorIntervals >= 3 && current.isVideoEnabled && !current.voiceFirstFallback) {
               this.localStream?.getVideoTracks().forEach((t) => {
@@ -2081,14 +2223,25 @@ export class ShushCallEngine {
           } else if (quality === 'fair') {
             this.consecutivePoorIntervals = 0;
             this.consecutiveGoodIntervals = 0;
-            this.currentVideoBitrateCap = Math.min(maxCap, Math.max(320_000, Math.round(this.currentVideoBitrateCap * 0.8)));
-            await configureMediaSenders(pc, lowData, this.currentVideoBitrateCap);
+            this.currentVideoBitrateCap = Math.min(maxCap, Math.max(360_000, Math.round(this.currentVideoBitrateCap * 0.82)));
+            this.currentScaleDownBy = Math.min(1.75, Math.max(1.25, this.currentScaleDownBy));
+            await configureMediaSenders(pc, lowData, this.currentVideoBitrateCap, {
+              scaleDownBy: this.currentScaleDownBy,
+              maxFramerate: 24,
+              hdBoost,
+            });
           } else {
             this.consecutivePoorIntervals = 0;
             this.consecutiveGoodIntervals++;
-            if (this.currentVideoBitrateCap < maxCap) {
+            const targetScale = lowData ? 1.35 : 1.0;
+            if (this.currentVideoBitrateCap < maxCap || this.currentScaleDownBy > targetScale) {
               this.currentVideoBitrateCap = Math.min(maxCap, Math.round(this.currentVideoBitrateCap * 1.35));
-              await configureMediaSenders(pc, lowData, this.currentVideoBitrateCap);
+              this.currentScaleDownBy = Math.max(targetScale, this.currentScaleDownBy - 0.3);
+              await configureMediaSenders(pc, lowData, this.currentVideoBitrateCap, {
+                scaleDownBy: this.currentScaleDownBy,
+                maxFramerate: lowData ? 24 : 30,
+                hdBoost,
+              });
             }
             if (this.consecutiveGoodIntervals >= 2 && current.voiceFirstFallback) {
               this.localStream?.getVideoTracks().forEach((t) => {

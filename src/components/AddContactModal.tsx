@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import QRCode from 'qrcode';
-import { X, Copy, Check, QrCode, Volume2 } from 'lucide-react';
+import { X, Copy, Check, QrCode, Volume2, ImagePlus, RefreshCw } from 'lucide-react';
 import type { UserIdentity } from '../types/shush';
 import { parseHandle } from '../crypto/vault';
 import {
@@ -20,6 +20,7 @@ interface AddContactModalProps {
   batterySaver: boolean;
   onClose: () => void;
   onAddContactByHandle: (displayName: string, username: string, specialCode: string) => Promise<void>;
+  onRotateInviteCode?: () => Promise<void>;
   onSecureCopy: (text: string, label: string) => void;
   onShareInvite: (handle: string, label?: string) => void;
 }
@@ -30,11 +31,17 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
   batterySaver,
   onClose,
   onAddContactByHandle,
+  onRotateInviteCode,
   onSecureCopy,
   onShareInvite,
 }) => {
+  const [activeSection, setActiveSection] = useState<'add' | 'invite'>(
+    initialInviteCode ? 'add' : 'add'
+  );
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
+  const [rotatingCode, setRotatingCode] = useState(false);
+  const [confirmRotate, setConfirmRotate] = useState(false);
   const [inputMode, setInputMode] = useState<'code' | 'scanner' | 'sound'>('code');
   const [handleInput, setHandleInput] = useState(initialInviteCode || '');
   const [aliasInput, setAliasInput] = useState('');
@@ -42,6 +49,7 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
   const [busy, setBusy] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const qrGalleryInputRef = useRef<HTMLInputElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraPausedIdle, setCameraPausedIdle] = useState(false);
@@ -89,7 +97,7 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
 
   // Strict Auto-Closing QR Camera Scanner (releases immediately on hide, switch, close, or idle)
   useEffect(() => {
-    if (inputMode !== 'scanner' || cameraPausedIdle) {
+    if (activeSection !== 'add' || inputMode !== 'scanner' || cameraPausedIdle) {
       stopQrCamera();
       return;
     }
@@ -166,11 +174,11 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
       document.removeEventListener('visibilitychange', onVisibility);
       stopQrCamera();
     };
-  }, [inputMode, cameraPausedIdle, batterySaver, stopQrCamera]);
+  }, [activeSection, inputMode, cameraPausedIdle, batterySaver, stopQrCamera]);
 
   // Auto-stop acoustic mic/speaker on tab switch, hide, or unmount
   useEffect(() => {
-    if (inputMode !== 'sound') {
+    if (activeSection !== 'add' || inputMode !== 'sound') {
       stopAcoustic();
     }
     const onVisibility = () => {
@@ -181,7 +189,7 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
       document.removeEventListener('visibilitychange', onVisibility);
       stopAcoustic();
     };
-  }, [inputMode, stopAcoustic]);
+  }, [activeSection, inputMode, stopAcoustic]);
 
   const handleEmitSoundInvite = async () => {
     stopAcoustic();
@@ -286,16 +294,47 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
         </button>
       </header>
 
-      <div className="flex-1 overflow-y-auto no-scrollbar px-5 pt-5 pb-[calc(1.5rem+env(safe-area-inset-bottom))] space-y-5">
-        {/* Share Your Invite */}
+      {/* Top 2-Tab Switcher: Add Contact | My Invite */}
+      <div className="px-5 pt-3 pb-1 shrink-0">
+        <div className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)]">
+          <button
+            type="button"
+            onClick={() => setActiveSection('add')}
+            className={`h-10 rounded-xl text-xs font-display font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+              activeSection === 'add'
+                ? 'bg-[var(--shush-accent)] text-[var(--shush-accent-fg)]'
+                : 'text-[var(--shush-muted)]'
+            }`}
+          >
+            <ShushUserAddIcon className="w-4 h-4" />
+            Add Contact
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('invite')}
+            className={`h-10 rounded-xl text-xs font-display font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+              activeSection === 'invite'
+                ? 'bg-[var(--shush-accent)] text-[var(--shush-accent-fg)]'
+                : 'text-[var(--shush-muted)]'
+            }`}
+          >
+            <QrCode className="w-4 h-4" />
+            My Invite
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto no-scrollbar px-5 pt-4 pb-[calc(1.5rem+env(safe-area-inset-bottom))] space-y-5">
+        {activeSection === 'invite' ? (
+        /* Share Your Invite */
         <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] p-5 flex flex-col items-center text-center">
           <div className="text-xs font-medium text-[var(--shush-muted)] mb-3">Your private invite</div>
 
           <div className="p-3 rounded-2xl bg-white shadow-sm mb-3.5">
             {qrDataUrl ? (
-              <img src={qrDataUrl} alt="Your Shush QR" className="w-40 h-40 block" />
+              <img src={qrDataUrl} alt="Your Shush QR" className="w-44 h-44 block" />
             ) : (
-              <div className="w-40 h-40 flex items-center justify-center text-slate-400">
+              <div className="w-44 h-44 flex items-center justify-center text-slate-400">
                 <QrCode className="w-12 h-12" />
               </div>
             )}
@@ -325,9 +364,56 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
               Share Link
             </button>
           </div>
-        </section>
 
-        {/* Add Someone (Code / QR / Nearby Sound) */}
+          {onRotateInviteCode && (
+            <div className="mt-3 w-full">
+              {!confirmRotate ? (
+                <button
+                  type="button"
+                  disabled={rotatingCode}
+                  onClick={() => setConfirmRotate(true)}
+                  className="w-full h-10 rounded-xl text-xs font-medium text-[var(--shush-muted)] hover:text-[var(--shush-accent)] flex items-center justify-center gap-1.5"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${rotatingCode ? 'animate-spin' : ''}`} />
+                  <span>Rotate / Reset Invite Code</span>
+                </button>
+              ) : (
+                <div className="p-3 rounded-2xl bg-[var(--shush-bg)] border border-[var(--shush-border)] space-y-2 text-center">
+                  <p className="text-[11px] text-[var(--shush-muted)] leading-relaxed">
+                    Generate a fresh invite code? Old invite links will stop working; existing contacts stay updated automatically.
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={rotatingCode}
+                      onClick={async () => {
+                        setRotatingCode(true);
+                        try {
+                          await onRotateInviteCode();
+                        } finally {
+                          setRotatingCode(false);
+                          setConfirmRotate(false);
+                        }
+                      }}
+                      className="h-10 rounded-xl shush-brand-gradient text-[var(--shush-accent-fg)] text-xs font-semibold"
+                    >
+                      {rotatingCode ? 'Rotating…' : 'Confirm Reset'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRotate(false)}
+                      className="h-10 rounded-xl bg-[var(--shush-elevated)] text-xs font-medium"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+        ) : (
+        /* Add Someone (Code / QR / Nearby Sound) */
         <section className="rounded-3xl bg-[var(--shush-surface)] border border-[var(--shush-border)] p-5">
           <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--shush-bg)] mb-4">
             <button
@@ -447,8 +533,55 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
                   </div>
                 )}
               </div>
+              <input
+                ref={qrGalleryInputRef}
+                type="file"
+                accept="image/*"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  setCameraError('');
+                  try {
+                    const BarcodeDetectorCtor = (
+                      window as unknown as {
+                        BarcodeDetector?: new (opts: { formats: string[] }) => {
+                          detect: (src: ImageBitmap | HTMLImageElement) => Promise<{ rawValue?: string }[]>;
+                        };
+                      }
+                    ).BarcodeDetector;
+                    if (!BarcodeDetectorCtor) {
+                      setCameraError('QR photo scan is not supported on this browser — paste the code instead.');
+                      return;
+                    }
+                    const bitmap = await createImageBitmap(file);
+                    const detector = new BarcodeDetectorCtor({ formats: ['qr_code'] });
+                    const codes = await detector.detect(bitmap);
+                    bitmap.close();
+                    const found = codes.map((c) => parseHandle(c.rawValue || '')).find(Boolean);
+                    if (found) {
+                      stopQrCamera();
+                      setHandleInput(`${found.username}#${found.specialCode}`);
+                      setInputMode('code');
+                    } else {
+                      setCameraError('No valid Shush QR code found in that image.');
+                    }
+                  } catch {
+                    setCameraError('Could not scan QR from that image. Try pasting their invite code.');
+                  }
+                }}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => qrGalleryInputRef.current?.click()}
+                className="w-full h-11 rounded-xl bg-[var(--shush-elevated)] text-xs font-semibold flex items-center justify-center gap-2 active:scale-95 transition-transform"
+              >
+                <ImagePlus className="w-4 h-4 text-[var(--shush-accent)]" />
+                <span>Scan QR from Gallery</span>
+              </button>
               <p className="text-xs text-center text-[var(--shush-muted)]">
-                Point your camera at a friend&apos;s Shush QR code.
+                Point your camera at a friend&apos;s Shush QR code or choose a screenshot from Gallery.
               </p>
             </div>
           )}
@@ -498,6 +631,7 @@ export const AddContactModal: React.FC<AddContactModalProps> = ({
             </div>
           )}
         </section>
+        )}
       </div>
     </motion.div>
   );

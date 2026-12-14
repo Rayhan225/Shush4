@@ -7,15 +7,25 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react';
 import type {
   ActiveCallSession,
+  AppIconDisguiseId,
   AppSettings,
+  ChatFolder,
+  ChatFontSize,
   ChatMessage,
   ChatThemeId,
+  ChatWallpaperId,
   Contact,
+  ContactCardData,
+  ContactRequest,
   CustomSticker,
+  DisappearingTimerSec,
   InstantMoment,
-  MomentLifetime,
+  LocationData,
+  LockMode,
   PingKind,
+  PollData,
   ReplyRef,
+  ScheduledMessageItem,
   SketchStroke,
   StickerPack,
   TabId,
@@ -23,9 +33,12 @@ import type {
   WatchTogetherEvent,
   WrappedVaultStorage,
 } from './types/shush';
+
+export const SAVED_MESSAGES_CONTACT_ID = 'saved-self';
 import {
   ANDROID_KEYSTORE_CREDENTIAL_MARKER,
   authenticateNativeOrPlatformBiometric,
+  clearDecoyVault,
   clearDeviceBiometricKey,
   clearEphemeralChatKeys,
   clearLocalVaultStorage,
@@ -37,13 +50,18 @@ import {
   encryptMediaBlob,
   formatHandle,
   formatSafetyFingerprint,
+  generateLocalAutoUnlockSecret,
+  generateSpecialCode,
   getDeviceSecurityCapabilities,
+  isEnvelopeLockRequired,
   loadWrappedVaultEnvelope,
   parseHandle,
+  saveDecoyVault,
   saveEncryptedVault,
   sha256Hex,
   syncNativeBiometricPin,
   unlockEncryptedVault,
+  unlockVaultAutomatically,
   zeroizeBytes,
   type DeviceSecurityCapabilities,
 } from './crypto/vault';
@@ -55,16 +73,26 @@ import {
 } from './data/seedData';
 import { resolveThemeOption } from './data/themes';
 import {
+  clearAllLocalMedia,
+  dataUrlToBlob,
+  deleteLocalMediaRecord,
   deleteLocalMediaRecords,
+  getLocalMediaBlob,
   getLocalMediaRecord,
   pruneOrphanedMediaRecords,
+  putLocalMediaBlob,
   putLocalMediaRecord,
   triggerDeviceDownload,
 } from './storage/mediaStore';
 import {
+  claimUniqueIdentity,
   clearShushNotifications,
+  formatNotificationByPrivacy,
   hapticTick,
+  isQuietHoursActive,
+  playCustomVibrate,
   playGentlePingChime,
+  playNotificationTone,
   setHapticsEnabled,
   showShushNotification,
   transportClient,
@@ -74,6 +102,11 @@ import {
   type IncomingSignal,
   type TransportConnectionState,
 } from './transport/transportClient';
+import {
+  generateP2PFileKeyBundle,
+  P2P_CHUNK_BYTES,
+  p2pFileEngine,
+} from './transport/p2pFileEngine';
 import { callEngine } from './transport/callEngine';
 import {
   getPublicShareOrigin,
@@ -88,11 +121,15 @@ import { ChatListTab } from './components/ChatListTab';
 import { ChatDetailScreen } from './components/ChatDetailScreen';
 import { CallsTab } from './components/CallsTab';
 import { MomentsTab } from './components/MomentsTab';
+import type { ComposedMomentPayload } from './components/MomentComposerOverlay';
 import { VaultSettingsTab } from './components/VaultSettingsTab';
 import { AddContactModal } from './components/AddContactModal';
 import { CallOverlay } from './components/CallOverlay';
+import { GlobalStarredModal } from './components/GlobalStarredModal';
+import { ContactsDirectoryModal } from './components/ContactsDirectoryModal';
+import { StorageManagerModal } from './components/StorageManagerModal';
 import { Avatar } from './components/Avatar';
-import { X, Send } from 'lucide-react';
+import { X, Send, Bookmark } from 'lucide-react';
 import {
   ShushCallsIcon,
   ShushChatsIcon,
@@ -102,6 +139,16 @@ import {
 } from './components/ShushIcons';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+const APP_DISGUISE_META: Record<
+  AppIconDisguiseId,
+  { title: string; symbol: string; bg: string; fg: string }
+> = {
+  shush: { title: 'Shush', symbol: 'S', bg: '#09121E', fg: '#38BDF8' },
+  calculator: { title: 'Calculator', symbol: '±', bg: '#18181B', fg: '#F59E0B' },
+  notes: { title: 'Quick Notes', symbol: '✎', bg: '#1E293B', fg: '#FDE047' },
+  minimal: { title: 'Workspace', symbol: '●', bg: '#111827', fg: '#E5E7EB' },
+};
 
 function isBlockedPeer(vault: VaultData | null | undefined, rendezvousId: string): boolean {
   if (!vault || !rendezvousId) return false;
@@ -189,7 +236,9 @@ export default function App() {
     loadWrappedVaultEnvelope()
   );
   const [vaultData, setVaultData] = useState<VaultData | null>(null);
-  const [isLocked, setIsLocked] = useState<boolean>(() => Boolean(loadWrappedVaultEnvelope()));
+  const [isLocked, setIsLocked] = useState<boolean>(() =>
+    isEnvelopeLockRequired(loadWrappedVaultEnvelope())
+  );
   const [privacyBlurred, setPrivacyBlurred] = useState(false);
   const [deviceSecurityCaps, setDeviceSecurityCaps] = useState<DeviceSecurityCapabilities | null>(
     null
@@ -198,16 +247,37 @@ export default function App() {
   const dekRef = useRef<Uint8Array | null>(null);
   const sessionPinRef = useRef<string>('');
   const fingerprintPinCacheRef = useRef<string>('');
+  const isDecoySessionRef = useRef<boolean>(false);
   const leftAppAtRef = useRef<number | null>(null);
   const typingClearTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   const [activeTab, setActiveTab] = useState<TabId>('chats');
   const [openChatId, setOpenChatId] = useState<string | null>(null);
+  const [focusMessageId, setFocusMessageId] = useState<string | null>(null);
   const openChatIdRef = useRef<string | null>(null);
   openChatIdRef.current = openChatId;
   const [addContactOpen, setAddContactOpen] = useState(false);
+  const [starredHubOpen, setStarredHubOpen] = useState(false);
+  const [storageManagerOpen, setStorageManagerOpen] = useState(false);
+  const [contactsDirectoryOpen, setContactsDirectoryOpen] = useState(false);
+  const [chatsScrollSignal, setChatsScrollSignal] = useState(0);
   const [pendingInviteFromUrl, setPendingInviteFromUrl] = useState<string>('');
+  const [pendingCallFromUrl, setPendingCallFromUrl] = useState<{
+    handle: string;
+    mode: 'voice' | 'video';
+  } | null>(null);
   const [pendingExternalShare, setPendingExternalShare] = useState<string>('');
+  const [pendingExternalMediaShare, setPendingExternalMediaShare] = useState<{
+    fileName: string;
+    mimeType: string;
+    dataUrl: string;
+    sizeBytes?: number;
+  } | null>(null);
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : true
+  );
   const [pingRippleByChat, setPingRippleByChat] = useState<
     Record<string, { tick: number; label: string }>
   >({});
@@ -261,9 +331,24 @@ export default function App() {
     95,
     () => callEngine.togglePiP()
   );
-  useBackHandler(Boolean(pendingExternalShare), 86, () => setPendingExternalShare(''));
   useBackHandler(
-    !isLocked && !openChatId && !addContactOpen && !pendingExternalShare && activeTab !== 'chats',
+    Boolean(pendingExternalShare || pendingExternalMediaShare),
+    86,
+    () => {
+      setPendingExternalShare('');
+      setPendingExternalMediaShare(null);
+    }
+  );
+  useBackHandler(
+    !isLocked &&
+      !openChatId &&
+      !addContactOpen &&
+      !starredHubOpen &&
+      !storageManagerOpen &&
+      !contactsDirectoryOpen &&
+      !pendingExternalShare &&
+      !pendingExternalMediaShare &&
+      activeTab !== 'chats',
     20,
     () => setActiveTab('chats')
   );
@@ -274,9 +359,51 @@ export default function App() {
     toastTimerRef.current = setTimeout(() => setToast(null), durationMs);
   }, []);
 
+  // Auto-unlock vault seamlessly on launch when Optional App Lock is disabled
+  useEffect(() => {
+    if (!vaultEnvelope || vaultData || isEnvelopeLockRequired(vaultEnvelope)) return;
+    let cancelled = false;
+    void unlockVaultAutomatically(vaultEnvelope)
+      .then((res) => {
+        if (cancelled) return;
+        if (!res) {
+          setIsLocked(true);
+          return;
+        }
+        dekRef.current = res.rawDek;
+        sessionPinRef.current = res.secret;
+        isDecoySessionRef.current = false;
+        setVaultData(dedupeVaultData(res.vaultData));
+        setIsLocked(false);
+      })
+      .catch(() => {
+        if (!cancelled) setIsLocked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [vaultEnvelope, Boolean(vaultData)]);
+
+  // Track OS dark/light theme preference for System Auto Theme
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    setSystemPrefersDark(mq.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+
   // Sync theme CSS custom properties, dark variant class, Android browser theme-color, and native Android system bars
   useEffect(() => {
-    const resolved = resolveThemeOption(activeSettings.theme);
+    const baseTheme = activeSettings.themeFollowSystem
+      ? systemPrefersDark
+        ? activeSettings.theme === 'pure-black'
+          ? 'pure-black'
+          : 'shush-dusk'
+        : 'shush-daylight'
+      : activeSettings.theme;
+    const resolved = resolveThemeOption(baseTheme);
     document.documentElement.setAttribute('data-theme', resolved.id);
     document.documentElement.classList.toggle('dark', resolved.isDark);
     const metaTheme = document.querySelector('meta[name="theme-color"]');
@@ -284,7 +411,57 @@ export default function App() {
       metaTheme.setAttribute('content', resolved.themeColor);
     }
     getShushAndroidBridge()?.setSystemBarTheme?.(resolved.themeColor, resolved.isDark);
-  }, [activeSettings.theme]);
+  }, [activeSettings.theme, activeSettings.themeFollowSystem, systemPrefersDark]);
+
+  // Apply App Icon & Title Disguise to tab title & favicon
+  useEffect(() => {
+    const disguise = APP_DISGUISE_META[activeSettings.appIconDisguise || 'shush'] || APP_DISGUISE_META.shush;
+    document.title = disguise.title;
+    try {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="${disguise.bg}"/><text x="32" y="42" text-anchor="middle" font-size="32" font-family="sans-serif" font-weight="700" fill="${disguise.fg}">${disguise.symbol}</text></svg>`;
+      const href = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+      let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+      if (!link) {
+        link = document.createElement('link');
+        link.rel = 'icon';
+        document.head.appendChild(link);
+      }
+      link.href = href;
+    } catch {
+      // Ignore DOM favicon restrictions
+    }
+  }, [activeSettings.appIconDisguise]);
+
+  // Sync notification privacy, quiet hours, and muted senders to Android background keep-alive service
+  const mutedSendersKey = useMemo(() => {
+    const now = Date.now();
+    return (vaultData?.contacts || [])
+      .filter((c) => c.mutedUntil && (c.mutedUntil === -1 || c.mutedUntil > now))
+      .map((c) => c.rendezvousId)
+      .sort()
+      .join(',');
+  }, [vaultData?.contacts]);
+
+  useEffect(() => {
+    if (!vaultData) return;
+    try {
+      const payload = JSON.stringify({
+        notificationPrivacy: vaultData.settings.notificationPrivacy || 'full',
+        quietHours: vaultData.settings.quietHours || { enabled: false, startHour: 23, endHour: 7 },
+        mutedRendezvousIds: mutedSendersKey ? mutedSendersKey.split(',') : [],
+      });
+      getShushAndroidBridge()?.syncNotificationPrefs?.(payload);
+    } catch {
+      // Non-blocking
+    }
+  }, [
+    vaultData?.settings.notificationPrivacy,
+    vaultData?.settings.quietHours?.enabled,
+    vaultData?.settings.quietHours?.startHour,
+    vaultData?.settings.quietHours?.endHour,
+    mutedSendersKey,
+    Boolean(vaultData),
+  ]);
 
   // Sync native Android FLAG_SECURE (blocks screenshots & recent-apps preview at OS level)
   useEffect(() => {
@@ -338,25 +515,33 @@ export default function App() {
     transportClient.setKnownContacts(vaultData.contacts.map((c) => c.rendezvousId));
   }, [contactRendezvousKey]);
 
-  // Sweep orphaned IndexedDB media blobs once shortly after unlock (zero startup overhead, zero storage bloat)
+  // Sweep orphaned IndexedDB media blobs once shortly after unlock while preserving active resumable checkpoints & P2P transfers
   useEffect(() => {
     if (!vaultData || isLocked) return;
     const timer = setTimeout(() => {
       const current = vaultDataRef.current;
       if (!current) return;
       const activeIds = new Set<string>();
+      const activeTransferOrBlobIds = p2pFileEngine.getActiveTransferIds();
       for (const list of Object.values(current.messages)) {
         for (const id of collectMediaIds(list)) activeIds.add(id);
+        for (const m of list) {
+          if (m.attachment?.hdBlobId) activeTransferOrBlobIds.add(m.attachment.hdBlobId);
+          if (m.attachment?.transferId) activeTransferOrBlobIds.add(m.attachment.transferId);
+          if (m.voiceNote?.blobId) activeTransferOrBlobIds.add(m.voiceNote.blobId);
+        }
       }
-      void pruneOrphanedMediaRecords(activeIds);
+      void pruneOrphanedMediaRecords(activeIds, activeTransferOrBlobIds);
     }, 4500);
     return () => clearTimeout(timer);
   }, [Boolean(vaultData), isLocked]);
 
-  // Detect shared ?invite=name#CODE link OR Web Share Target (?share_title / ?share_text / ?share_url)
+  // Detect shared ?invite=name#CODE link, ?call=name#CODE&mode=voice|video link, OR Web/Android Share Target
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const inv = params.get('invite');
+    const callHandle = params.get('call');
+    const callModeParam = params.get('mode') === 'video' ? 'video' : 'voice';
     const shareParts = [
       params.get('share_title'),
       params.get('share_text'),
@@ -370,6 +555,10 @@ export default function App() {
       setPendingInviteFromUrl(inv);
       cleaned = true;
     }
+    if (callHandle && parseHandle(callHandle)) {
+      setPendingCallFromUrl({ handle: callHandle, mode: callModeParam });
+      cleaned = true;
+    }
     if (shareParts.length > 0) {
       setPendingExternalShare(shareParts.join('\n'));
       cleaned = true;
@@ -378,11 +567,36 @@ export default function App() {
       window.history.replaceState({}, '', window.location.pathname);
     }
 
-    // Consume any native Android ACTION_SEND share intent on launch & listen for live shares
+    // Consume any native Android ACTION_SEND share intent (text OR media/file URI) on launch & listen for live shares
     const bridge = getShushAndroidBridge();
     const initialNativeShare = bridge?.consumePendingShare?.();
     if (initialNativeShare && initialNativeShare.trim()) {
       setPendingExternalShare(initialNativeShare.trim());
+    }
+    const initialMediaRaw = bridge?.consumePendingSharePayload?.();
+    if (initialMediaRaw && initialMediaRaw.trim()) {
+      try {
+        const parsed = JSON.parse(initialMediaRaw) as {
+          kind?: string;
+          text?: string;
+          fileName?: string;
+          mimeType?: string;
+          dataUrl?: string;
+          sizeBytes?: number;
+        };
+        if (parsed.kind === 'media' && parsed.dataUrl) {
+          setPendingExternalMediaShare({
+            fileName: parsed.fileName || 'shared-file',
+            mimeType: parsed.mimeType || 'application/octet-stream',
+            dataUrl: parsed.dataUrl,
+            sizeBytes: parsed.sizeBytes,
+          });
+        } else if (parsed.text?.trim()) {
+          setPendingExternalShare(parsed.text.trim());
+        }
+      } catch {
+        // Ignore malformed share payload
+      }
     }
     const onNativeShare = (ev: Event) => {
       const detail = (ev as CustomEvent<{ text?: string }>).detail;
@@ -390,9 +604,27 @@ export default function App() {
         setPendingExternalShare(detail.text.trim());
       }
     };
+    const onNativeMediaShare = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        fileName?: string;
+        mimeType?: string;
+        dataUrl?: string;
+        sizeBytes?: number;
+      }>).detail;
+      if (detail?.dataUrl) {
+        setPendingExternalMediaShare({
+          fileName: detail.fileName || 'shared-file',
+          mimeType: detail.mimeType || 'application/octet-stream',
+          dataUrl: detail.dataUrl,
+          sizeBytes: detail.sizeBytes,
+        });
+      }
+    };
     window.addEventListener('shush:external-share', onNativeShare);
+    window.addEventListener('shush:external-share-media', onNativeMediaShare);
     return () => {
       window.removeEventListener('shush:external-share', onNativeShare);
+      window.removeEventListener('shush:external-share-media', onNativeMediaShare);
     };
   }, []);
 
@@ -435,16 +667,20 @@ export default function App() {
     [handleSecureCopy]
   );
 
-  // Persist encrypted vault mutations immediately
+  // Persist encrypted vault mutations immediately (never overwrites real vault during Decoy session)
   const mutateVault = useCallback((updater: (prev: VaultData) => VaultData) => {
     setVaultData((prev) => {
       if (!prev) return prev;
       const next = updater(prev);
       vaultDataRef.current = next;
+      if (isDecoySessionRef.current) {
+        return next;
+      }
       const rawDek = dekRef.current;
       const pin = sessionPinRef.current;
       if (rawDek && pin) {
         const existing = loadWrappedVaultEnvelope();
+        const lockEnabled = Boolean(next.settings.appLockEnabled);
         void saveEncryptedVault(
           pin,
           rawDek,
@@ -452,12 +688,151 @@ export default function App() {
           existing?.saltB64,
           existing
             ? { ivB64: existing.wrappedDekIvB64, cipherB64: existing.wrappedDekCipherB64 }
-            : undefined
+            : undefined,
+          {
+            lockEnabled,
+            lockMode: next.settings.lockMode || 'pin',
+            autoUnlockSecretB64: lockEnabled ? undefined : pin,
+            maxFailedAttempts: next.settings.maxFailedUnlockAttempts || 0,
+          }
         ).then(setVaultEnvelope);
       }
       return next;
     });
   }, []);
+
+  // Configure Zero-Server Binary WebRTC P2P File Engine & auto-hydrate waiting/paused transfers
+  useEffect(() => {
+    if (!vaultData || isLocked) return;
+    p2pFileEngine.configure({
+      myRendezvousId: vaultData.identity.rendezvousId,
+      onNotify: notify,
+      onUpdate: (upd) => {
+        if (upd.state === 'completed' || upd.state === 'paused' || upd.state === 'canceled' || upd.state === 'waiting-peer' || upd.state === 'failed') {
+          mutateVault((prev) => {
+            let completedP2PBytes = 0;
+            const updatedList = (prev.messages[upd.contactId] || []).map((m) => {
+              if (m.id === upd.messageId && m.attachment) {
+                if (upd.state === 'completed' && m.attachment.transferState !== 'completed') {
+                  completedP2PBytes = m.attachment.fileSizeBytes || m.attachment.hdBytes || 0;
+                }
+                return {
+                  ...m,
+                  attachment: {
+                    ...m.attachment,
+                    transferState: upd.state,
+                    transferProgress: upd.progress,
+                    receivedChunks: upd.receivedChunks,
+                    totalChunks: upd.totalChunks,
+                    transferSpeedBps: upd.speedBps,
+                    transferEtaSec: upd.etaSec,
+                    localMediaId: upd.localMediaId ?? m.attachment.localMediaId,
+                    hdDownloaded: upd.state === 'completed' ? true : m.attachment.hdDownloaded,
+                  },
+                };
+              }
+              return m;
+            });
+            const prevUsage = prev.dataUsage || {
+              messagesBytes: 0,
+              mediaBytes: 0,
+              p2pBytes: 0,
+              callsBytes: 0,
+              resetAt: Date.now(),
+            };
+            return {
+              ...prev,
+              messages: {
+                ...prev.messages,
+                [upd.contactId]: updatedList,
+              },
+              dataUsage:
+                completedP2PBytes > 0
+                  ? { ...prevUsage, p2pBytes: prevUsage.p2pBytes + completedP2PBytes }
+                  : prev.dataUsage,
+            };
+          });
+        } else {
+          // High-frequency live speed/progress updates stay in React state (zero disk re-encryption churn)
+          setVaultData((prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              messages: {
+                ...prev.messages,
+                [upd.contactId]: (prev.messages[upd.contactId] || []).map((m) =>
+                  m.id === upd.messageId && m.attachment
+                    ? {
+                        ...m,
+                        attachment: {
+                          ...m.attachment,
+                          transferState: upd.state,
+                          transferProgress: upd.progress,
+                          receivedChunks: upd.receivedChunks,
+                          totalChunks: upd.totalChunks,
+                          transferSpeedBps: upd.speedBps,
+                          transferEtaSec: upd.etaSec,
+                        },
+                      }
+                    : m
+                ),
+              },
+            };
+          });
+        }
+      },
+    });
+
+    // Restore any pending/waiting P2P transfers from encrypted vault so they auto-resume when peer comes online
+    const current = vaultDataRef.current;
+    if (current) {
+      for (const contact of current.contacts) {
+        if (contact.isOnline) {
+          p2pFileEngine.markPeerPresence(contact.rendezvousId, true);
+        }
+        const list = current.messages[contact.id] || [];
+        for (const m of list) {
+          const att = m.attachment;
+          if (
+            m.type === 'file' &&
+            att?.transferMode === 'p2p' &&
+            att.transferId &&
+            att.hdKeyB64 &&
+            att.transferState !== 'completed' &&
+            att.transferState !== 'canceled'
+          ) {
+            if (m.sender === 'me' && att.localMediaId) {
+              p2pFileEngine.registerOutboundJob({
+                transferId: att.transferId,
+                contactId: contact.id,
+                peerRendezvousId: contact.rendezvousId,
+                messageId: m.id,
+                localMediaId: att.localMediaId,
+                fileName: att.fileName,
+                mimeType: att.mimeType,
+                fileSizeBytes: att.fileSizeBytes,
+                keyB64: att.hdKeyB64,
+                initialState: att.transferState === 'paused' ? 'paused' : 'waiting-peer',
+              });
+            } else if (m.sender === 'peer' && !att.localMediaId) {
+              void p2pFileEngine.registerInboundJob({
+                transferId: att.transferId,
+                contactId: contact.id,
+                peerRendezvousId: contact.rendezvousId,
+                messageId: m.id,
+                fileName: att.fileName,
+                mimeType: att.mimeType,
+                fileSizeBytes: att.fileSizeBytes,
+                totalChunks: att.totalChunks || Math.max(1, Math.ceil(att.fileSizeBytes / P2P_CHUNK_BYTES)),
+                keyB64: att.hdKeyB64,
+                initialState: att.transferState === 'paused' ? 'paused' : 'waiting-peer',
+              });
+            }
+          }
+        }
+      }
+    }
+  }, [vaultData?.identity.rendezvousId, isLocked, mutateVault, notify]);
 
   // Sync encrypted contacts snapshot silently for 12-word recovery
   const syncContactsSilently = useCallback(async (data: VaultData) => {
@@ -477,16 +852,31 @@ export default function App() {
     const myActiveMoments = vault.moments.filter((m) => m.ownerId === 'me' && m.expiresAt > now);
     if (myActiveMoments.length === 0 || targets.length === 0) return;
     for (const moment of myActiveMoments) {
+      const allowedTargets = targets.filter((c) => {
+        if (moment.audience === 'except') {
+          return !(moment.audienceContactIds || []).includes(c.id);
+        }
+        if (moment.audience === 'only') {
+          return (moment.audienceContactIds || []).includes(c.id);
+        }
+        return true;
+      });
+      if (allowedTargets.length === 0) continue;
       const wirePayload: DecryptedMomentPayload = {
         momentId: moment.id,
+        mediaKind: moment.mediaKind || 'image',
         imageDataUrl: moment.imageDataUrl,
+        videoDataUrl: moment.videoDataUrl,
+        textBg: moment.textBg,
+        textFont: moment.textFont,
+        textContent: moment.textContent,
         caption: moment.caption,
         createdAt: moment.createdAt,
         expiresAt: moment.expiresAt,
         lifetime: moment.lifetime,
       };
       await Promise.all(
-        targets.map(async (contact) => {
+        allowedTargets.map(async (contact) => {
           const syncKey = `${moment.id}:${contact.rendezvousId}`;
           if (syncedMomentsRef.current.has(syncKey)) return;
           syncedMomentsRef.current.add(syncKey);
@@ -514,7 +904,7 @@ export default function App() {
     }
   }, []);
 
-  // Broadcast self display name + profile picture to EVERY added contact
+  // Broadcast self display name + profile picture + bio/status to EVERY added contact
   const broadcastProfileToContacts = useCallback(
     async (identity: VaultData['identity'], targetContacts: Contact[]) => {
       if (targetContacts.length === 0) return;
@@ -522,6 +912,8 @@ export default function App() {
         displayName: identity.displayName,
         handle: identity.handle,
         avatarDataUrl: identity.avatarDataUrl,
+        bio: identity.bio,
+        statusEmoji: identity.statusEmoji,
         updatedAt: Date.now(),
       };
       const updateId = `prof-${identity.rendezvousId.slice(0, 8)}-${payload.updatedAt}`;
@@ -548,7 +940,7 @@ export default function App() {
     []
   );
 
-  // Discord-style mutual contact add packet (delivers our name, handle, avatar & key directly to peer)
+  // Discord-style mutual contact add packet (delivers our name, handle, avatar, bio & key directly to peer)
   const sendMutualContactAdd = useCallback(
     async (
       identity: VaultData['identity'],
@@ -561,6 +953,8 @@ export default function App() {
         displayName: identity.displayName,
         handle: identity.handle,
         avatarDataUrl: identity.avatarDataUrl,
+        bio: identity.bio,
+        statusEmoji: identity.statusEmoji,
         updatedAt: Date.now(),
       };
       let ciphertext: string | undefined;
@@ -598,16 +992,27 @@ export default function App() {
 
   // Lock vault cleanly, zeroize RAM DEK & ephemeral per-chat session keys
   const lockVault = useCallback(() => {
+    const current = vaultDataRef.current;
+    if (current && !current.settings.appLockEnabled) {
+      notify('Set up App Lock in Settings first.');
+      setActiveTab('settings');
+      setOpenChatId(null);
+      return;
+    }
     zeroizeBytes(dekRef.current);
     dekRef.current = null;
     clearEphemeralChatKeys();
     sessionPinRef.current = '';
+    isDecoySessionRef.current = false;
     setIsLocked(true);
     setPrivacyBlurred(false);
     setAddContactOpen(false);
-  }, []);
+    setStarredHubOpen(false);
+    setStorageManagerOpen(false);
+    setContactsDirectoryOpen(false);
+  }, [notify]);
 
-  // Privacy Screen blur on app switch + LOCK ONLY WHEN LEAVING THE APP
+  // Privacy Screen blur on app switch + LOCK ONLY WHEN LEAVING THE APP (only when appLockEnabled)
   useEffect(() => {
     if (!vaultData || isLocked) return;
 
@@ -630,7 +1035,7 @@ export default function App() {
         }
         const suppressLock =
           Date.now() < suppressNextLeaveLockUntilRef.current || callEngine.hasActiveCall();
-        if (current.settings.lockOnLeave && !suppressLock) {
+        if (current.settings.appLockEnabled && current.settings.lockOnLeave && !suppressLock) {
           leftAppAtRef.current = Date.now();
           if (current.settings.leaveLockDelaySeconds === 0) {
             lockVault();
@@ -641,6 +1046,7 @@ export default function App() {
         const leftAt = leftAppAtRef.current;
         leftAppAtRef.current = null;
         if (
+          current.settings.appLockEnabled &&
           current.settings.lockOnLeave &&
           leftAt &&
           current.settings.leaveLockDelaySeconds > 0 &&
@@ -664,6 +1070,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [
+    vaultData?.settings.appLockEnabled,
     vaultData?.settings.lockOnLeave,
     vaultData?.settings.leaveLockDelaySeconds,
     vaultData?.settings.privacyScreenOnSwitch,
@@ -744,13 +1151,47 @@ export default function App() {
     };
   }, []);
 
+  const resolveContactById = useCallback((vault: VaultData, contactId: string): Contact | null => {
+    if (contactId === SAVED_MESSAGES_CONTACT_ID) {
+      return {
+        id: SAVED_MESSAGES_CONTACT_ID,
+        displayName: 'Saved Messages',
+        handle: vault.identity.handle,
+        rendezvousId: vault.identity.rendezvousId,
+        avatarUrl: vault.identity.avatarDataUrl,
+        initials: 'ME',
+        accentTone: 'from-cyan-500 to-teal-500',
+        fingerprint: vault.identity.fingerprint,
+        publicKeyJwk: vault.identity.publicKeyJwk,
+        favorite: true,
+        isOnline: true,
+        unreadCount: 0,
+        isSelfNotes: true,
+      };
+    }
+    return vault.contacts.find((c) => c.id === contactId) || null;
+  }, []);
+
   // Zero-delay encrypted message dispatch helper (races Direct P2P + Local Bus + Relay)
   const transmitMessage = useCallback(
     async (contact: Contact, msg: ChatMessage, extraWire?: Partial<DecryptedPeerWireMessage>) => {
       const currentVault = vaultDataRef.current;
       if (!currentVault) return;
+      if (contact.isSelfNotes || contact.id === SAVED_MESSAGES_CONTACT_ID) {
+        mutateVault((prev) => ({
+          ...prev,
+          messages: {
+            ...prev.messages,
+            [contact.id]: (prev.messages[contact.id] || []).map((m) =>
+              m.id === msg.id ? { ...m, status: 'read', deliveredAt: Date.now(), readAt: Date.now() } : m
+            ),
+          },
+        }));
+        return;
+      }
 
       const wirePayload: DecryptedPeerWireMessage = {
+        wireAction: extraWire?.wireAction || 'message',
         messageId: msg.id,
         type: msg.type,
         text: msg.text,
@@ -759,6 +1200,7 @@ export default function App() {
         voiceDurationSec: msg.voiceNote?.durationSec,
         voiceWaveform: msg.voiceNote?.waveform,
         voiceAudioDataUrl: extraWire?.voiceAudioDataUrl,
+        voiceTranscript: extraWire?.voiceTranscript ?? msg.voiceNote?.transcript,
         fileName: msg.attachment?.fileName,
         fileSizeBytes: msg.attachment?.fileSizeBytes,
         mimeType: msg.attachment?.mimeType,
@@ -767,12 +1209,24 @@ export default function App() {
         lightBytes: msg.attachment?.lightBytes,
         hdAvailable: msg.attachment?.hdAvailable,
         hdBytes: msg.attachment?.hdBytes,
-        hdBlobId: extraWire?.hdBlobId ?? msg.attachment?.hdBlobId,
-        hdKeyB64: extraWire?.hdKeyB64 ?? msg.attachment?.hdKeyB64,
-        hdChunkCount: extraWire?.hdChunkCount ?? msg.attachment?.hdChunkCount,
+        hdBlobId: extraWire?.hdBlobId ?? msg.attachment?.hdBlobId ?? msg.voiceNote?.blobId,
+        hdKeyB64: extraWire?.hdKeyB64 ?? msg.attachment?.hdKeyB64 ?? msg.voiceNote?.keyB64,
+        hdChunkCount: extraWire?.hdChunkCount ?? msg.attachment?.hdChunkCount ?? msg.voiceNote?.chunkCount,
         gifUrl: msg.attachment?.gifUrl,
         stickerDataUrl: msg.attachment?.stickerDataUrl,
         sharedPack: msg.attachment?.sharedPack,
+        transferId: extraWire?.transferId ?? msg.attachment?.transferId,
+        transferMode: extraWire?.transferMode ?? msg.attachment?.transferMode,
+        totalChunks: extraWire?.totalChunks ?? msg.attachment?.totalChunks,
+        sha256: extraWire?.sha256 ?? msg.attachment?.sha256,
+        poll: msg.poll,
+        location: msg.location,
+        contactCard: msg.contactCard,
+        videoNote: extraWire?.videoNote ?? msg.videoNote,
+        viewOnce: msg.viewOnce,
+        albumGroupId: msg.albumGroupId,
+        silent: msg.silent,
+        expiresAt: msg.expiresAt,
       };
 
       const { ciphertext, iv } = await encryptE2EPayload(
@@ -794,29 +1248,100 @@ export default function App() {
         iv,
       });
 
+      const wireBytes = Math.round(ciphertext.length * 0.75);
+      const isMediaPayload =
+        msg.type === 'image' ||
+        msg.type === 'voice' ||
+        msg.type === 'video-note' ||
+        msg.type === 'file' ||
+        msg.type === 'sketch';
+
       if (result === 'direct') {
-        mutateVault((prev) => ({
-          ...prev,
-          messages: {
-            ...prev.messages,
-            [contact.id]: (prev.messages[contact.id] || []).map((m) =>
-              m.id === msg.id ? { ...m, status: 'delivered' } : m
-            ),
-          },
-        }));
+        const now = Date.now();
+        mutateVault((prev) => {
+          const prevUsage = prev.dataUsage || {
+            messagesBytes: 0,
+            mediaBytes: 0,
+            p2pBytes: 0,
+            callsBytes: 0,
+            resetAt: now,
+          };
+          return {
+            ...prev,
+            messages: {
+              ...prev.messages,
+              [contact.id]: (prev.messages[contact.id] || []).map((m) =>
+                m.id === msg.id ? { ...m, status: 'delivered', deliveredAt: m.deliveredAt || now } : m
+              ),
+            },
+            dataUsage: {
+              ...prevUsage,
+              messagesBytes: prevUsage.messagesBytes + (isMediaPayload ? 0 : wireBytes),
+              mediaBytes: prevUsage.mediaBytes + (isMediaPayload ? wireBytes : 0),
+            },
+          };
+        });
       } else if (result === 'relay') {
-        mutateVault((prev) => ({
-          ...prev,
-          messages: {
-            ...prev.messages,
-            [contact.id]: (prev.messages[contact.id] || []).map((m) =>
-              m.id === msg.id && m.status === 'queued' ? { ...m, status: 'sent' } : m
-            ),
-          },
-        }));
+        mutateVault((prev) => {
+          const prevUsage = prev.dataUsage || {
+            messagesBytes: 0,
+            mediaBytes: 0,
+            p2pBytes: 0,
+            callsBytes: 0,
+            resetAt: Date.now(),
+          };
+          return {
+            ...prev,
+            messages: {
+              ...prev.messages,
+              [contact.id]: (prev.messages[contact.id] || []).map((m) =>
+                m.id === msg.id && m.status === 'queued' ? { ...m, status: 'sent' } : m
+              ),
+            },
+            dataUsage: {
+              ...prevUsage,
+              messagesBytes: prevUsage.messagesBytes + (isMediaPayload ? 0 : wireBytes),
+              mediaBytes: prevUsage.mediaBytes + (isMediaPayload ? wireBytes : 0),
+            },
+          };
+        });
       }
     },
     [mutateVault]
+  );
+
+  // Send E2E encrypted control sync packet (message edit, poll vote, view-once burn, disappearing timer)
+  const sendWireControl = useCallback(
+    async (contact: Contact, control: Partial<DecryptedPeerWireMessage>) => {
+      const currentVault = vaultDataRef.current;
+      if (!currentVault || contact.isSelfNotes || contact.id === SAVED_MESSAGES_CONTACT_ID) return;
+      const ctrlId = `ctrl-${crypto.randomUUID()}`;
+      const wirePayload: DecryptedPeerWireMessage = {
+        messageId: ctrlId,
+        type: 'text',
+        text: '',
+        timestamp: Date.now(),
+        ...control,
+      };
+      const { ciphertext, iv } = await encryptE2EPayload(
+        currentVault.identity.rendezvousId,
+        contact.rendezvousId,
+        wirePayload as unknown as Record<string, unknown>,
+        currentVault.identity.privateKeyJwk,
+        contact.publicKeyJwk
+      );
+      transportClient.sendEncryptedEnvelope({
+        targetRendezvousId: contact.rendezvousId,
+        senderRendezvousId: currentVault.identity.rendezvousId,
+        senderDisplayName: currentVault.identity.displayName,
+        senderHandle: currentVault.identity.handle,
+        senderPublicKeyJwk: currentVault.identity.publicKeyJwk,
+        messageId: ctrlId,
+        ciphertext,
+        iv,
+      });
+    },
+    []
   );
 
   // Flush any offline-queued messages immediately when connection returns
@@ -829,8 +1354,11 @@ export default function App() {
       );
       for (const msg of queued) {
         let voiceAudioDataUrl: string | undefined;
-        if (msg.type === 'voice' && msg.voiceNote?.mediaLocalId) {
-          voiceAudioDataUrl = (await getLocalMediaRecord(msg.voiceNote.mediaLocalId)) || undefined;
+        if (msg.type === 'voice' && msg.voiceNote?.mediaLocalId && !msg.voiceNote.blobId) {
+          const rec = await getLocalMediaRecord(msg.voiceNote.mediaLocalId);
+          if (rec && rec.startsWith('data:') && rec.length <= 420_000) {
+            voiceAudioDataUrl = rec;
+          }
         }
         await transmitMessage(contact, msg, { voiceAudioDataUrl });
       }
@@ -899,6 +1427,25 @@ export default function App() {
         };
       },
       isBlocked: (rendezvousId) => isBlockedPeer(vaultDataRef.current, rendezvousId),
+      onCallBytesDelta: (deltaBytes) => {
+        if (deltaBytes <= 0) return;
+        mutateVault((prev) => {
+          const prevUsage = prev.dataUsage || {
+            messagesBytes: 0,
+            mediaBytes: 0,
+            p2pBytes: 0,
+            callsBytes: 0,
+            resetAt: Date.now(),
+          };
+          return {
+            ...prev,
+            dataUsage: {
+              ...prevUsage,
+              callsBytes: prevUsage.callsBytes + deltaBytes,
+            },
+          };
+        });
+      },
       isLowDataMode: () =>
         Boolean(
           vaultDataRef.current?.settings.dataSaverCalls || powerNet.effectiveBandwidthSaver
@@ -909,16 +1456,48 @@ export default function App() {
         setRemoteStream(rs);
       },
       onCallRecord: (rec) => {
-        mutateVault((prev) => ({
-          ...prev,
-          calls: [
-            {
-              id: `call-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-              ...rec,
-            },
-            ...prev.calls,
-          ],
-        }));
+        const callMsgId = `callev-${rec.timestamp}-${rec.mode}-${rec.direction}`;
+        const label =
+          rec.direction === 'missed'
+            ? `Missed ${rec.mode} call`
+            : `${rec.direction === 'outgoing' ? 'Outgoing' : 'Incoming'} ${rec.mode} call`;
+        mutateVault((prev) => {
+          const existingMsgs = prev.messages[rec.contactId] || [];
+          const hasEvent = existingMsgs.some((m) => m.id === callMsgId);
+          return {
+            ...prev,
+            calls: [
+              {
+                id: `call-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                ...rec,
+              },
+              ...prev.calls,
+            ],
+            messages: hasEvent
+              ? prev.messages
+              : {
+                  ...prev.messages,
+                  [rec.contactId]: [
+                    ...existingMsgs,
+                    {
+                      id: callMsgId,
+                      chatId: rec.contactId,
+                      sender: rec.direction === 'outgoing' ? 'me' : 'peer',
+                      type: 'call-event',
+                      text: label,
+                      timestamp: rec.timestamp || Date.now(),
+                      status: 'read',
+                      reactions: {},
+                      callEvent: {
+                        mode: rec.mode,
+                        direction: rec.direction,
+                        durationSec: rec.durationSec,
+                      },
+                    },
+                  ],
+                },
+          };
+        });
       },
       onNotify: (msg) => notify(msg),
     });
@@ -1100,8 +1679,138 @@ export default function App() {
         triggerDeviceDownload(dataUrl, att.fileName);
         notify(`Saved ${att.fileName} to your device.`);
       } else {
-        notify(`${att.fileName} saved privately in Shush.`);
+        notify(`${att.fileName} ready in Shush.`);
       }
+    },
+    [mutateVault, notify]
+  );
+
+  const handleRetryVoiceDownload = useCallback(
+    async (contactId: string, messageId: string): Promise<string | null> => {
+      const currentVault = vaultDataRef.current;
+      if (!currentVault) return null;
+      const msg = (currentVault.messages[contactId] || []).find((m) => m.id === messageId);
+      const vn = msg?.voiceNote;
+      if (!msg || !vn) return null;
+
+      if (vn.mediaLocalId) {
+        const existing = await getLocalMediaRecord(vn.mediaLocalId);
+        if (existing) return existing;
+      }
+      if (!vn.blobId || !vn.keyB64) {
+        notify('Voice audio is no longer available.');
+        return null;
+      }
+
+      setVaultData((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          messages: {
+            ...prev.messages,
+            [contactId]: (prev.messages[contactId] || []).map((m) =>
+              m.id === messageId && m.voiceNote
+                ? { ...m, voiceNote: { ...m.voiceNote, downloadState: 'downloading' } }
+                : m
+            ),
+          },
+        };
+      });
+
+      const encryptedVoice = await transportClient.downloadEncryptedBlob(vn.blobId, vn.chunkCount);
+      if (encryptedVoice) {
+        try {
+          const audioUrl = await decryptMediaBlob(
+            vn.keyB64,
+            encryptedVoice.iv,
+            encryptedVoice.ciphertext
+          );
+          const localId = `voice_${msg.id}`;
+          await putLocalMediaRecord(localId, audioUrl);
+          mutateVault((prev) => ({
+            ...prev,
+            messages: {
+              ...prev.messages,
+              [contactId]: (prev.messages[contactId] || []).map((m) =>
+                m.id === messageId && m.voiceNote
+                  ? {
+                      ...m,
+                      voiceNote: {
+                        ...m.voiceNote,
+                        mediaLocalId: localId,
+                        downloadState: 'ready',
+                      },
+                    }
+                  : m
+              ),
+            },
+          }));
+          return audioUrl;
+        } catch {
+          // Fall through to failed state
+        }
+      }
+
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: (prev.messages[contactId] || []).map((m) =>
+            m.id === messageId && m.voiceNote
+              ? { ...m, voiceNote: { ...m.voiceNote, downloadState: 'failed' } }
+              : m
+          ),
+        },
+      }));
+      notify('Could not download voice message yet — tap to retry.');
+      return null;
+    },
+    [mutateVault, notify]
+  );
+
+  const handleMarkAttachmentSaved = useCallback(
+    (contactId: string, messageId: string) => {
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: (prev.messages[contactId] || []).map((m) =>
+            m.id === messageId && m.attachment
+              ? { ...m, attachment: { ...m.attachment, savedToDevice: true } }
+              : m
+          ),
+        },
+      }));
+    },
+    [mutateVault]
+  );
+
+  const handleRemoveLocalAttachmentCopy = useCallback(
+    async (contactId: string, messageId: string) => {
+      const current = vaultDataRef.current;
+      const msg = (current?.messages[contactId] || []).find((m) => m.id === messageId);
+      if (msg?.attachment?.localMediaId) {
+        await deleteLocalMediaRecord(msg.attachment.localMediaId);
+      }
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: (prev.messages[contactId] || []).map((m) =>
+            m.id === messageId && m.attachment
+              ? {
+                  ...m,
+                  attachment: {
+                    ...m.attachment,
+                    localMediaId: undefined,
+                    hdDownloaded: false,
+                  },
+                }
+              : m
+          ),
+        },
+      }));
+      notify('Removed local copy from Shush.');
     },
     [mutateVault, notify]
   );
@@ -1131,7 +1840,10 @@ export default function App() {
         if (onlinePeers.length > 0) {
           const onlineSet = new Set(onlinePeers);
           const onlineContacts = current.contacts.filter((c) => onlineSet.has(c.rendezvousId));
-          onlineContacts.forEach((c) => void transportClient.ensureDirectDataChannel(c.rendezvousId));
+          onlineContacts.forEach((c) => {
+            void transportClient.ensureDirectDataChannel(c.rendezvousId);
+            p2pFileEngine.markPeerPresence(c.rendezvousId, true);
+          });
           if (onlineContacts.length > 0) {
             void broadcastProfileToContacts(current.identity, onlineContacts);
           }
@@ -1191,6 +1903,8 @@ export default function App() {
               : c
           ),
         }));
+
+        p2pFileEngine.markPeerPresence(rendezvousId, online);
 
         if (online) {
           void transportClient.ensureDirectDataChannel(rendezvousId);
@@ -1283,6 +1997,8 @@ export default function App() {
                   displayName: nextName || c.displayName,
                   initials: nextInitials || c.initials,
                   avatarUrl: decoded?.avatarDataUrl ?? c.avatarUrl,
+                  bio: decoded?.bio !== undefined ? decoded.bio : c.bio,
+                  statusEmoji: decoded?.statusEmoji !== undefined ? decoded.statusEmoji : c.statusEmoji,
                   publicKeyJwk: upd.senderPublicKeyJwk || c.publicKeyJwk,
                 }
               : c
@@ -1346,6 +2062,8 @@ export default function App() {
                     handle: handle || c.handle,
                     initials: initials || c.initials,
                     avatarUrl: avatarUrl ?? c.avatarUrl,
+                    bio: decoded?.bio !== undefined ? decoded.bio : c.bio,
+                    statusEmoji: decoded?.statusEmoji !== undefined ? decoded.statusEmoji : c.statusEmoji,
                     publicKeyJwk: add.senderPublicKeyJwk || c.publicKeyJwk,
                     isOnline: true,
                     lastSeenAt: Date.now(),
@@ -1353,6 +2071,30 @@ export default function App() {
                 : c
             ),
           }));
+        } else if (current.settings.requireContactApproval !== false && !add.isReply) {
+          // Gate unknown incoming contact requests until user taps Accept / Delete / Block
+          const reqItem: ContactRequest = {
+            id: `req-${add.senderRendezvousId.slice(0, 10)}`,
+            rendezvousId: add.senderRendezvousId,
+            displayName,
+            handle,
+            avatarUrl,
+            initials,
+            accentTone: pickToneForString(add.senderRendezvousId),
+            publicKeyJwk: add.senderPublicKeyJwk,
+            receivedAt: Date.now(),
+          };
+          mutateVault((prev) => {
+            const list = prev.contactRequests || [];
+            if (list.some((r) => r.rendezvousId === add.senderRendezvousId)) return prev;
+            return {
+              ...prev,
+              contactRequests: [reqItem, ...list],
+            };
+          });
+          hapticTick(10);
+          notify(`New contact request from ${displayName}`);
+          return;
         } else {
           const fp = formatSafetyFingerprint(await sha256Hex(`fp:${add.senderRendezvousId}`));
           const newContact: Contact = {
@@ -1363,12 +2105,15 @@ export default function App() {
             initials,
             accentTone: pickToneForString(add.senderRendezvousId),
             avatarUrl,
+            bio: decoded?.bio,
+            statusEmoji: decoded?.statusEmoji,
             fingerprint: fp,
             publicKeyJwk: add.senderPublicKeyJwk,
             favorite: false,
             isOnline: true,
             lastSeenAt: Date.now(),
             unreadCount: 0,
+            disappearingTimerSec: current.settings.defaultDisappearingTimerSec || 0,
           };
 
           const nextContacts = [newContact, ...current.contacts];
@@ -1600,7 +2345,12 @@ export default function App() {
           ownerId: contact.id,
           ownerName: contact.displayName,
           ownerAvatarUrl: contact.avatarUrl,
+          mediaKind: decoded.mediaKind || (decoded.videoDataUrl ? 'video' : decoded.textContent ? 'text' : 'image'),
           imageDataUrl: decoded.imageDataUrl,
+          videoDataUrl: decoded.videoDataUrl,
+          textBg: decoded.textBg,
+          textFont: decoded.textFont,
+          textContent: decoded.textContent,
           caption: decoded.caption,
           createdAt: decoded.createdAt,
           expiresAt: decoded.expiresAt,
@@ -1727,7 +2477,85 @@ export default function App() {
           };
         }
 
+        // Handle E2E control wire events (edits, poll votes, view-once burns, disappearing timer changes)
+        if (decrypted.wireAction && decrypted.wireAction !== 'message') {
+          if (decrypted.wireAction === 'edit' && decrypted.targetMessageId && typeof decrypted.editedText === 'string') {
+            mutateVault((prev) => ({
+              ...prev,
+              messages: {
+                ...prev.messages,
+                [contact!.id]: (prev.messages[contact!.id] || []).map((m) =>
+                  m.id === decrypted.targetMessageId
+                    ? { ...m, text: decrypted.editedText!, editedAt: decrypted.editedAt || Date.now() }
+                    : m
+                ),
+              },
+            }));
+          } else if (decrypted.wireAction === 'poll-vote' && decrypted.targetMessageId && Array.isArray(decrypted.pollOptionIds)) {
+            const chosen = new Set(decrypted.pollOptionIds);
+            mutateVault((prev) => ({
+              ...prev,
+              messages: {
+                ...prev.messages,
+                [contact!.id]: (prev.messages[contact!.id] || []).map((m) => {
+                  if (m.id !== decrypted.targetMessageId || !m.poll) return m;
+                  return {
+                    ...m,
+                    poll: {
+                      ...m.poll,
+                      options: m.poll.options.map((opt) => {
+                        const withoutPeer = opt.voterIds.filter((v) => v !== 'peer');
+                        return chosen.has(opt.id)
+                          ? { ...opt, voterIds: [...withoutPeer, 'peer'] }
+                          : { ...opt, voterIds: withoutPeer };
+                      }),
+                    },
+                  };
+                }),
+              },
+            }));
+          } else if (decrypted.wireAction === 'view-once-opened' && decrypted.targetMessageId) {
+            mutateVault((prev) => ({
+              ...prev,
+              messages: {
+                ...prev.messages,
+                [contact!.id]: (prev.messages[contact!.id] || []).map((m) =>
+                  m.id === decrypted.targetMessageId
+                    ? {
+                        ...m,
+                        viewOnceOpened: true,
+                        attachment: m.attachment
+                          ? {
+                              ...m.attachment,
+                              lightDataUrl: undefined,
+                              microPreviewDataUrl: undefined,
+                              localMediaId: undefined,
+                            }
+                          : undefined,
+                      }
+                    : m
+                ),
+              },
+            }));
+          } else if (decrypted.wireAction === 'disappearing-timer' && typeof decrypted.disappearingTimerSec === 'number') {
+            const timerSec = decrypted.disappearingTimerSec as DisappearingTimerSec;
+            mutateVault((prev) => ({
+              ...prev,
+              contacts: prev.contacts.map((c) =>
+                c.id === contact!.id ? { ...c, disappearingTimerSec: timerSec } : c
+              ),
+            }));
+            notify(
+              timerSec > 0
+                ? `${getContactDisplayName(contact)} set disappearing messages.`
+                : `${getContactDisplayName(contact)} turned off disappearing messages.`
+            );
+          }
+          return;
+        }
+
         let voiceLocalId: string | undefined;
+        let voiceDownloadState: 'ready' | 'downloading' | 'failed' = 'ready';
         if (decrypted.type === 'voice') {
           if (decrypted.voiceAudioDataUrl) {
             voiceLocalId = `voice_${decrypted.messageId}`;
@@ -1739,24 +2567,37 @@ export default function App() {
             );
             if (encryptedVoice) {
               try {
+                // Fixed parameter order: decryptMediaBlob(keyB64, ivB64, ciphertextB64)
                 const audioUrl = await decryptMediaBlob(
-                  encryptedVoice.ciphertext,
+                  decrypted.hdKeyB64,
                   encryptedVoice.iv,
-                  decrypted.hdKeyB64
+                  encryptedVoice.ciphertext
                 );
                 voiceLocalId = `voice_${decrypted.messageId}`;
                 await putLocalMediaRecord(voiceLocalId, audioUrl);
               } catch {
-                // Ignore corrupt voice blob
+                voiceDownloadState = 'failed';
               }
+            } else {
+              voiceDownloadState = 'failed';
             }
           }
+        }
+        let videoNoteLocalId: string | undefined;
+        if (decrypted.type === 'video-note' && decrypted.videoNote?.videoDataUrl) {
+          videoNoteLocalId = `vnote_${decrypted.messageId || env.messageId}`;
+          await putLocalMediaRecord(videoNoteLocalId, decrypted.videoNote.videoDataUrl);
         }
         let fileLocalId: string | undefined;
         if (decrypted.type === 'file' && decrypted.lightDataUrl) {
           fileLocalId = `file_${decrypted.messageId || env.messageId}`;
           await putLocalMediaRecord(fileLocalId, decrypted.lightDataUrl);
         }
+
+        const isIncomingP2PFile =
+          decrypted.type === 'file' &&
+          decrypted.transferMode === 'p2p' &&
+          Boolean(decrypted.transferId && decrypted.hdKeyB64);
 
         const incomingMsg: ChatMessage = {
           id: decrypted.messageId || env.messageId,
@@ -1766,14 +2607,40 @@ export default function App() {
           text: decrypted.text || '',
           timestamp: decrypted.timestamp || env.timestamp || Date.now(),
           status: 'delivered',
+          deliveredAt: Date.now(),
           replyTo: decrypted.replyTo,
           reactions: {},
+          silent: decrypted.silent,
+          viewOnce: decrypted.viewOnce,
+          albumGroupId: decrypted.albumGroupId,
+          expiresAt:
+            decrypted.expiresAt ||
+            (contact.disappearingTimerSec
+              ? Date.now() + contact.disappearingTimerSec * 1000
+              : undefined),
+          poll: decrypted.poll,
+          location: decrypted.location,
+          contactCard: decrypted.contactCard,
+          videoNote:
+            decrypted.type === 'video-note' && decrypted.videoNote
+              ? {
+                  durationSec: decrypted.videoNote.durationSec || 1,
+                  localMediaId: videoNoteLocalId,
+                  mimeType: decrypted.videoNote.mimeType,
+                  posterDataUrl: decrypted.videoNote.posterDataUrl,
+                }
+              : undefined,
           voiceNote:
             decrypted.type === 'voice'
               ? {
                   durationSec: decrypted.voiceDurationSec || 1,
                   waveform: decrypted.voiceWaveform || [0.3, 0.5, 0.7, 0.4, 0.6, 0.3],
                   mediaLocalId: voiceLocalId,
+                  blobId: decrypted.hdBlobId,
+                  keyB64: decrypted.hdKeyB64,
+                  chunkCount: decrypted.hdChunkCount,
+                  downloadState: voiceDownloadState,
+                  transcript: decrypted.voiceTranscript,
                 }
               : undefined,
           attachment:
@@ -1799,9 +2666,32 @@ export default function App() {
                   gifUrl: decrypted.gifUrl,
                   stickerDataUrl: decrypted.stickerDataUrl,
                   sharedPack: decrypted.sharedPack,
+                  transferId: decrypted.transferId,
+                  transferMode: isIncomingP2PFile ? 'p2p' : 'blob',
+                  transferState: isIncomingP2PFile ? 'waiting-peer' : undefined,
+                  transferProgress: isIncomingP2PFile ? 0 : undefined,
+                  totalChunks: decrypted.totalChunks,
+                  receivedChunks: isIncomingP2PFile ? 0 : undefined,
+                  sha256: decrypted.sha256,
                 }
               : undefined,
         };
+
+        if (isIncomingP2PFile && decrypted.transferId && decrypted.hdKeyB64) {
+          void p2pFileEngine.registerInboundJob({
+            transferId: decrypted.transferId,
+            contactId: contact.id,
+            peerRendezvousId: env.senderRendezvousId,
+            messageId: incomingMsg.id,
+            fileName: decrypted.fileName || 'file',
+            mimeType: decrypted.mimeType || 'application/octet-stream',
+            fileSizeBytes: decrypted.fileSizeBytes || 0,
+            totalChunks:
+              decrypted.totalChunks ||
+              Math.max(1, Math.ceil(Math.max(1, decrypted.fileSizeBytes || 1) / P2P_CHUNK_BYTES)),
+            keyB64: decrypted.hdKeyB64,
+          });
+        }
 
         const ensuredContact = contact;
         mutateVault((prev) => {
@@ -1829,6 +2719,16 @@ export default function App() {
               )
             : [{ ...ensuredContact, unreadCount: isViewing ? 0 : 1 }, ...prev.contacts];
 
+          const prevUsage = prev.dataUsage || {
+            messagesBytes: 0,
+            mediaBytes: 0,
+            p2pBytes: 0,
+            callsBytes: 0,
+            resetAt: Date.now(),
+          };
+          const rxBytes = incomingMsg.attachment?.lightBytes || incomingMsg.attachment?.fileSizeBytes || 0;
+          const textBytes = incomingMsg.text ? incomingMsg.text.length : 64;
+
           return {
             ...prev,
             contacts: updatedContacts,
@@ -1836,11 +2736,34 @@ export default function App() {
               ...prev.messages,
               [ensuredContact.id]: [...existingList, incomingMsg],
             },
+            dataUsage: {
+              ...prevUsage,
+              messagesBytes: prevUsage.messagesBytes + textBytes,
+              mediaBytes: prevUsage.mediaBytes + rxBytes,
+            },
           };
         });
 
-        hapticTick(10);
-        if (document.visibilityState === 'hidden') {
+        const isMutedChat = Boolean(
+          ensuredContact.mutedUntil &&
+            (ensuredContact.mutedUntil === -1 || ensuredContact.mutedUntil > Date.now())
+        );
+        const inQuietHours = isQuietHoursActive(currentVault.settings.quietHours);
+        const shouldSilence = Boolean(incomingMsg.silent || isMutedChat || inQuietHours);
+
+        if (!shouldSilence) {
+          playCustomVibrate(ensuredContact.vibratePattern || 'default');
+          if (
+            document.visibilityState === 'visible' &&
+            currentVault.settings.inAppSoundsEnabled !== false &&
+            openChatIdRef.current !== ensuredContact.id
+          ) {
+            playNotificationTone(
+              ensuredContact.notificationTone || currentVault.settings.notificationTone || 'chime'
+            );
+          }
+        }
+        if (document.visibilityState === 'hidden' && !isMutedChat && !inQuietHours) {
           const preview =
             incomingMsg.type === 'sticker'
               ? incomingMsg.attachment?.sharedPack
@@ -1851,15 +2774,28 @@ export default function App() {
                 : incomingMsg.type === 'sketch'
                   ? 'Sent a sketch'
                   : incomingMsg.type === 'image'
-                    ? 'Sent a photo'
+                    ? incomingMsg.viewOnce
+                      ? 'Sent a view-once photo'
+                      : 'Sent a photo'
                     : incomingMsg.type === 'voice'
                       ? 'Sent a voice message'
-                      : incomingMsg.text || 'New private message';
-          showShushNotification(
+                      : incomingMsg.type === 'video-note'
+                        ? 'Sent a video note'
+                        : incomingMsg.type === 'poll'
+                          ? `Poll: ${incomingMsg.poll?.question || ''}`
+                          : incomingMsg.type === 'location'
+                            ? 'Shared a location'
+                            : incomingMsg.type === 'contact-card'
+                              ? `Shared contact · ${incomingMsg.contactCard?.displayName || ''}`
+                              : incomingMsg.text || 'New private message';
+          const formatted = formatNotificationByPrivacy(
             getContactDisplayName(ensuredContact),
             preview,
-            `msg-${ensuredContact.id}`
+            currentVault.settings.notificationPrivacy || 'full'
           );
+          showShushNotification(formatted.title, formatted.body, `msg-${ensuredContact.id}`, {
+            silent: Boolean(incomingMsg.silent),
+          });
         }
         const sendReadReceipt =
           openChatIdRef.current === ensuredContact.id && currentVault.settings.readReceipts;
@@ -1872,11 +2808,22 @@ export default function App() {
           sendReadReceipt ? 'read' : 'delivered'
         );
 
-        // Auto-upgrade Light -> HD silently only if enabled AND bandwidth saver is NOT active
+        // Auto-upgrade Light -> HD silently respecting Wi-Fi vs Mobile Data auto-download rules
+        const connType = (navigator as { connection?: { type?: string } }).connection?.type;
+        const isCellular =
+          connType === 'cellular' ||
+          powerNet.networkEffectiveType === '2g' ||
+          powerNet.networkEffectiveType === '3g' ||
+          powerNet.networkEffectiveType === 'slow-2g';
+        const activeRules = isCellular
+          ? currentVault.settings.autoDownloadRules?.cellular
+          : currentVault.settings.autoDownloadRules?.wifi;
+        const allowAutoPhoto = activeRules ? activeRules.photos : true;
         if (
           incomingMsg.type === 'image' &&
           incomingMsg.attachment?.hdAvailable &&
           currentVault.settings.autoDownloadHd &&
+          allowAutoPhoto &&
           !powerNet.effectiveBandwidthSaver
         ) {
           const saveDev = currentVault.settings.mediaDownloadPreference === 'device';
@@ -1984,6 +2931,7 @@ export default function App() {
         setWatchEventByChat((prev) => ({ ...prev, [contact.id]: sync.event }));
       },
       receipt: (rcpt) => {
+        const now = Date.now();
         mutateVault((prev) => {
           const nextMessages: Record<string, ChatMessage[]> = { ...prev.messages };
           for (const [chatId, list] of Object.entries(nextMessages)) {
@@ -1994,6 +2942,11 @@ export default function App() {
                       ...m,
                       status: rcpt.status,
                       custodyHeld: rcpt.custodyHeld ?? m.custodyHeld,
+                      deliveredAt:
+                        rcpt.status === 'delivered' || rcpt.status === 'read'
+                          ? m.deliveredAt || now
+                          : m.deliveredAt,
+                      readAt: rcpt.status === 'read' ? m.readAt || now : m.readAt,
                     }
                   : m
               );
@@ -2005,8 +2958,14 @@ export default function App() {
       signal: (sig: IncomingSignal) => {
         void callEngine.handleIncomingSignal(sig);
       },
+      p2pFileSignal: (fromRendezvousId, signal) => {
+        p2pFileEngine.handleSignal(fromRendezvousId, signal);
+      },
       callMedia: ({ fromRendezvousId, frame }) => {
         callEngine.handleIncomingMediaFrame(fromRendezvousId, frame);
+      },
+      callMediaBinary: ({ fromRendezvousId, packet }) => {
+        callEngine.handleIncomingBinaryMediaPacket(fromRendezvousId, packet);
       },
     });
 
@@ -2047,8 +3006,9 @@ export default function App() {
   }, []);
 
   const handleSelectChat = useCallback(
-    (contactId: string) => {
+    (contactId: string, jumpMsgId?: string) => {
       setOpenChatId(contactId);
+      setFocusMessageId(jumpMsgId || null);
       clearShushNotifications(`msg-${contactId}`);
       const current = vaultDataRef.current;
       const contact = current?.contacts.find((c) => c.id === contactId);
@@ -2064,30 +3024,37 @@ export default function App() {
       }
       mutateVault((prev) => ({
         ...prev,
-        contacts: prev.contacts.map((c) => (c.id === contactId ? { ...c, unreadCount: 0 } : c)),
+        contacts: prev.contacts.map((c) =>
+          c.id === contactId ? { ...c, unreadCount: 0, markedUnread: false } : c
+        ),
       }));
     },
     [mutateVault]
   );
 
-  // Send Text Message
+  // Send Text Message (supports Silent Send & Disappearing Timer & Saved Messages)
   const handleSendText = useCallback(
-    (contactId: string, text: string, replyTo?: ReplyRef) => {
+    (contactId: string, text: string, replyTo?: ReplyRef, opts?: { silent?: boolean }) => {
       const currentVault = vaultDataRef.current;
       if (!currentVault) return;
-      const contact = currentVault.contacts.find((c) => c.id === contactId);
+      const contact = resolveContactById(currentVault, contactId);
       if (!contact) return;
 
+      const now = Date.now();
       const msg: ChatMessage = {
         id: `msg-${crypto.randomUUID()}`,
         chatId: contactId,
         sender: 'me',
         type: 'text',
         text,
-        timestamp: Date.now(),
-        status: 'queued',
+        timestamp: now,
+        status: contact.isSelfNotes ? 'read' : 'queued',
         replyTo,
         reactions: {},
+        silent: opts?.silent,
+        expiresAt: contact.disappearingTimerSec
+          ? now + contact.disappearingTimerSec * 1000
+          : undefined,
       };
 
       mutateVault((prev) => ({
@@ -2100,21 +3067,28 @@ export default function App() {
 
       void transmitMessage(contact, msg);
     },
-    [mutateVault, transmitMessage]
+    [mutateVault, resolveContactById, transmitMessage]
   );
 
-  // Send Real Voice Message
+  // Send Real Voice Message (with optional live speech transcript)
   const handleSendVoice = useCallback(
-    async (contactId: string, durationSec: number, waveform: number[], audioDataUrl: string) => {
+    async (
+      contactId: string,
+      durationSec: number,
+      waveform: number[],
+      audioDataUrl: string,
+      transcript?: string
+    ) => {
       const currentVault = vaultDataRef.current;
       if (!currentVault) return;
-      const contact = currentVault.contacts.find((c) => c.id === contactId);
+      const contact = resolveContactById(currentVault, contactId);
       if (!contact) return;
 
       const id = `voice-${crypto.randomUUID()}`;
       const localId = `voice_${id}`;
       await putLocalMediaRecord(localId, audioDataUrl);
 
+      const now = Date.now();
       const isLargeVoice = audioDataUrl.length > 420_000;
       const msg: ChatMessage = {
         id,
@@ -2122,13 +3096,17 @@ export default function App() {
         sender: 'me',
         type: 'voice',
         text: '',
-        timestamp: Date.now(),
-        status: 'queued',
+        timestamp: now,
+        status: contact.isSelfNotes ? 'read' : 'queued',
         reactions: {},
+        expiresAt: contact.disappearingTimerSec
+          ? now + contact.disappearingTimerSec * 1000
+          : undefined,
         voiceNote: {
           durationSec,
           waveform,
           mediaLocalId: localId,
+          transcript: transcript?.trim() || undefined,
         },
       };
 
@@ -2140,8 +3118,13 @@ export default function App() {
         },
       }));
 
+      if (contact.isSelfNotes) return;
+
       if (!isLargeVoice) {
-        void transmitMessage(contact, msg, { voiceAudioDataUrl: audioDataUrl });
+        void transmitMessage(contact, msg, {
+          voiceAudioDataUrl: audioDataUrl,
+          voiceTranscript: msg.voiceNote?.transcript,
+        });
       } else {
         const blobId = crypto.randomUUID();
         const enc = await encryptMediaBlob(audioDataUrl);
@@ -2151,17 +3134,38 @@ export default function App() {
           enc.ivB64,
           'audio/webm'
         );
+        mutateVault((prev) => ({
+          ...prev,
+          messages: {
+            ...prev.messages,
+            [contactId]: (prev.messages[contactId] || []).map((m) =>
+              m.id === id && m.voiceNote
+                ? {
+                    ...m,
+                    voiceNote: {
+                      ...m.voiceNote,
+                      blobId,
+                      keyB64: enc.keyB64,
+                      chunkCount: uploadRes.chunkCount,
+                      downloadState: 'ready',
+                    },
+                  }
+                : m
+            ),
+          },
+        }));
         void transmitMessage(contact, msg, {
           hdBlobId: blobId,
           hdKeyB64: enc.keyB64,
           hdChunkCount: uploadRes.chunkCount,
+          voiceTranscript: msg.voiceNote?.transcript,
         });
       }
     },
-    [mutateVault, transmitMessage]
+    [mutateVault, resolveContactById, transmitMessage]
   );
 
-  // Send 3-Stage Progressive Photo (Micro + Light fly immediately + Resumable Chunked HD uploaded)
+  // Send 3-Stage Progressive Photo (supports Captions, View-Once, Multi-Photo Album, Disappearing Timer)
   const handleSendPhoto = useCallback(
     async (
       contactId: string,
@@ -2173,11 +3177,13 @@ export default function App() {
         hdDataUrl: string;
         hdBytes: number;
         caption: string;
+        viewOnce?: boolean;
+        albumGroupId?: string;
       }
     ) => {
       const currentVault = vaultDataRef.current;
       if (!currentVault) return;
-      const contact = currentVault.contacts.find((c) => c.id === contactId);
+      const contact = resolveContactById(currentVault, contactId);
       if (!contact) return;
 
       const msgId = `img-${crypto.randomUUID()}`;
@@ -2187,15 +3193,21 @@ export default function App() {
       await putLocalMediaRecord(localHdId, payload.hdDataUrl);
       const encryptedHd = await encryptMediaBlob(payload.hdDataUrl);
 
+      const now = Date.now();
       const initialMsg: ChatMessage = {
         id: msgId,
         chatId: contactId,
         sender: 'me',
         type: 'image',
         text: payload.caption,
-        timestamp: Date.now(),
-        status: 'queued',
+        timestamp: now,
+        status: contact.isSelfNotes ? 'read' : 'queued',
         reactions: {},
+        viewOnce: payload.viewOnce,
+        albumGroupId: payload.albumGroupId,
+        expiresAt: contact.disappearingTimerSec
+          ? now + contact.disappearingTimerSec * 1000
+          : undefined,
         attachment: {
           fileName: payload.fileName,
           mimeType: 'image/jpeg',
@@ -2203,7 +3215,7 @@ export default function App() {
           microPreviewDataUrl: payload.microPreviewDataUrl,
           lightBytes: payload.lightBytes,
           lightDataUrl: payload.lightDataUrl,
-          hdAvailable: true,
+          hdAvailable: !payload.viewOnce,
           hdDownloaded: true,
           hdBytes: payload.hdBytes,
           hdBlobId,
@@ -2220,6 +3232,8 @@ export default function App() {
           [contactId]: [...(prev.messages[contactId] || []), initialMsg],
         },
       }));
+
+      if (contact.isSelfNotes) return;
 
       const uploadRes = await transportClient.uploadEncryptedBlob(
         hdBlobId,
@@ -2238,10 +3252,10 @@ export default function App() {
 
       void transmitMessage(contact, finalMsg);
     },
-    [mutateVault, transmitMessage]
+    [mutateVault, resolveContactById, transmitMessage]
   );
 
-  // Send File (resumable chunked encrypted blob upload)
+  // Send File (Zero-Server, Zero-Leak Binary WebRTC P2P Streaming — unlimited size, flat RAM, auto-queues if peer offline)
   const handleSendFile = useCallback(
     async (
       contactId: string,
@@ -2249,22 +3263,32 @@ export default function App() {
         fileName: string;
         fileSizeBytes: number;
         mimeType: string;
-        dataUrl: string;
+        file?: Blob;
+        dataUrl?: string;
       }
     ) => {
       const currentVault = vaultDataRef.current;
       if (!currentVault) return;
-      const contact = currentVault.contacts.find((c) => c.id === contactId);
+      const contact = resolveContactById(currentVault, contactId);
       if (!contact) return;
+
+      const fileBlob =
+        payload.file ||
+        (payload.dataUrl ? dataUrlToBlob(payload.dataUrl) : null);
+      if (!fileBlob) return;
 
       const msgId = `file-${crypto.randomUUID()}`;
       const localId = `file_${msgId}`;
-      const blobId = crypto.randomUUID();
+      const transferId = crypto.randomUUID();
+      const keyB64 = generateP2PFileKeyBundle();
+      const actualSize = fileBlob.size || payload.fileSizeBytes;
+      const totalChunks = Math.max(1, Math.ceil(Math.max(1, actualSize) / P2P_CHUNK_BYTES));
 
-      await putLocalMediaRecord(localId, payload.dataUrl);
-      const enc = await encryptMediaBlob(payload.dataUrl);
-      const inlineDataUrl = payload.dataUrl.length <= 420_000 ? payload.dataUrl : undefined;
+      // Store raw binary Blob directly in IndexedDB (zero Base64 bloat, zero server upload!)
+      await putLocalMediaBlob(localId, fileBlob);
 
+      const isSelf = Boolean(contact.isSelfNotes);
+      const initialState = isSelf ? 'completed' : contact.isOnline ? 'connecting' : 'waiting-peer';
       const initialMsg: ChatMessage = {
         id: msgId,
         chatId: contactId,
@@ -2272,21 +3296,24 @@ export default function App() {
         type: 'file',
         text: '',
         timestamp: Date.now(),
-        status: 'queued',
+        status: isSelf ? 'read' : 'queued',
         reactions: {},
         attachment: {
           fileName: payload.fileName,
-          mimeType: payload.mimeType,
-          fileSizeBytes: payload.fileSizeBytes,
-          lightBytes: payload.fileSizeBytes,
-          lightDataUrl: inlineDataUrl,
+          mimeType: payload.mimeType || fileBlob.type || 'application/octet-stream',
+          fileSizeBytes: actualSize,
+          lightBytes: actualSize,
           hdAvailable: true,
           hdDownloaded: true,
-          hdBytes: payload.fileSizeBytes,
-          hdBlobId: blobId,
-          hdKeyB64: enc.keyB64,
-          hdChunkCount: 1,
+          hdBytes: actualSize,
+          hdKeyB64: keyB64,
           localMediaId: localId,
+          transferId,
+          transferMode: 'p2p',
+          transferState: initialState,
+          transferProgress: isSelf ? 100 : 0,
+          totalChunks,
+          receivedChunks: isSelf ? totalChunks : 0,
         },
       };
 
@@ -2298,29 +3325,35 @@ export default function App() {
         },
       }));
 
-      const uploadRes = await transportClient.uploadEncryptedBlob(
-        blobId,
-        enc.ciphertextB64,
-        enc.ivB64,
-        payload.mimeType
-      );
+      if (isSelf) return;
 
-      const finalMsg: ChatMessage = {
-        ...initialMsg,
-        attachment: {
-          ...initialMsg.attachment!,
-          hdChunkCount: uploadRes.chunkCount,
-        },
-      };
+      p2pFileEngine.registerOutboundJob({
+        transferId,
+        contactId,
+        peerRendezvousId: contact.rendezvousId,
+        messageId: msgId,
+        localMediaId: localId,
+        fileName: payload.fileName,
+        mimeType: payload.mimeType || fileBlob.type || 'application/octet-stream',
+        fileSizeBytes: actualSize,
+        keyB64,
+        initialState,
+      });
 
-      void transmitMessage(contact, finalMsg);
+      // Send ONLY the tiny E2E-encrypted file manifest (zero file bytes ever touch any server!)
+      void transmitMessage(contact, initialMsg, {
+        hdKeyB64: keyB64,
+        transferId,
+        transferMode: 'p2p',
+        totalChunks,
+      });
     },
     [mutateVault, transmitMessage]
   );
 
-  // Publish Instant Moment strictly to ADDED contacts
+  // Publish Instant Moment (Photo / 30s Video / Text Card) strictly to audience-filtered ADDED contacts + Memories archive
   const handlePublishMoment = useCallback(
-    async (imageDataUrl: string, caption: string, lifetime: MomentLifetime) => {
+    async (payload: ComposedMomentPayload) => {
       const currentVault = vaultDataRef.current;
       if (!currentVault) return;
 
@@ -2333,11 +3366,18 @@ export default function App() {
         ownerId: 'me',
         ownerName: currentVault.identity.displayName,
         ownerAvatarUrl: currentVault.identity.avatarDataUrl,
-        imageDataUrl,
-        caption,
+        mediaKind: payload.mediaKind,
+        imageDataUrl: payload.imageDataUrl,
+        videoDataUrl: payload.videoDataUrl,
+        textBg: payload.textBg,
+        textFont: payload.textFont,
+        textContent: payload.textContent,
+        caption: payload.caption,
         createdAt: now,
         expiresAt,
-        lifetime,
+        lifetime: payload.lifetime,
+        audience: payload.audience,
+        audienceContactIds: payload.audienceContactIds,
         seenByIds: [],
         seenByEntries: [],
         reactions: [],
@@ -2347,19 +3387,38 @@ export default function App() {
       mutateVault((prev) => ({
         ...prev,
         moments: [myMoment, ...prev.moments],
+        momentMemories:
+          prev.settings.saveMomentsToMemories !== false
+            ? [myMoment, ...(prev.momentMemories || [])].slice(0, 60)
+            : prev.momentMemories || [],
       }));
+
+      const targetContacts = currentVault.contacts.filter((c) => {
+        if (payload.audience === 'except') {
+          return !(payload.audienceContactIds || []).includes(c.id);
+        }
+        if (payload.audience === 'only') {
+          return (payload.audienceContactIds || []).includes(c.id);
+        }
+        return true;
+      });
 
       const wirePayload: DecryptedMomentPayload = {
         momentId,
-        imageDataUrl,
-        caption,
+        mediaKind: payload.mediaKind,
+        imageDataUrl: payload.imageDataUrl,
+        videoDataUrl: payload.videoDataUrl,
+        textBg: payload.textBg,
+        textFont: payload.textFont,
+        textContent: payload.textContent,
+        caption: payload.caption,
         createdAt: now,
         expiresAt,
-        lifetime,
+        lifetime: payload.lifetime,
       };
 
       await Promise.all(
-        currentVault.contacts.map(async (contact) => {
+        targetContacts.map(async (contact) => {
           syncedMomentsRef.current.add(`${momentId}:${contact.rendezvousId}`);
           const { ciphertext, iv } = await encryptE2EPayload(
             currentVault.identity.rendezvousId,
@@ -2380,9 +3439,9 @@ export default function App() {
       );
 
       notify(
-        currentVault.contacts.length > 0
-          ? `Shared with ${currentVault.contacts.length} contact${currentVault.contacts.length === 1 ? '' : 's'}.`
-          : 'Moment posted (add contacts so they can see it).'
+        targetContacts.length > 0
+          ? `Shared with ${targetContacts.length} contact${targetContacts.length === 1 ? '' : 's'}.`
+          : 'Moment posted.'
       );
     },
     [mutateVault, notify]
@@ -2501,6 +3560,7 @@ export default function App() {
         favorite: false,
         isOnline: false,
         unreadCount: 0,
+        disappearingTimerSec: vaultDataRef.current?.settings.defaultDisappearingTimerSec || 0,
       };
 
       const currentVault = vaultDataRef.current;
@@ -2734,15 +3794,22 @@ export default function App() {
     await callEngine.acceptIncomingCall(opts);
   }, []);
 
-  // Update self profile name/photo and immediately broadcast to EVERY added contact
+  // Update self profile name/photo/bio/status and immediately broadcast to EVERY added contact
   const handleUpdateProfile = useCallback(
-    async (patch: { displayName?: string; avatarDataUrl?: string }) => {
+    async (patch: {
+      displayName?: string;
+      avatarDataUrl?: string;
+      bio?: string;
+      statusEmoji?: string;
+    }) => {
       const current = vaultDataRef.current;
       if (!current) return;
       const nextIdentity = {
         ...current.identity,
         displayName: patch.displayName ?? current.identity.displayName,
         avatarDataUrl: patch.avatarDataUrl ?? current.identity.avatarDataUrl,
+        bio: patch.bio !== undefined ? patch.bio : current.identity.bio,
+        statusEmoji: patch.statusEmoji !== undefined ? patch.statusEmoji : current.identity.statusEmoji,
       };
       mutateVault((prev) => ({
         ...prev,
@@ -2753,6 +3820,622 @@ export default function App() {
     },
     [broadcastProfileToContacts, mutateVault, notify]
   );
+
+  // Rotate / Reset Invite Code & Re-bind Transport
+  const handleRotateInviteCode = useCallback(async () => {
+    const current = vaultDataRef.current;
+    if (!current) return;
+    const username = current.identity.handle.split('#')[0] || 'member';
+    const nextCode = generateSpecialCode();
+    const nextHandle = formatHandle(username, nextCode);
+    const [cleanU, cleanC] = nextHandle.split('#');
+    const nextRendezvousId = await computeRendezvousId(cleanU, cleanC);
+    const claim = await claimUniqueIdentity(nextHandle, current.identity.publicKeyJwk);
+    if (!claim.ok) {
+      notify(claim.error || 'Could not rotate invite code right now.');
+      return;
+    }
+    const nextIdentity = {
+      ...current.identity,
+      specialCode: cleanC,
+      handle: nextHandle,
+      rendezvousId: nextRendezvousId,
+    };
+    mutateVault((prev) => ({
+      ...prev,
+      identity: nextIdentity,
+    }));
+    transportClient.connect(
+      nextIdentity.rendezvousId,
+      nextIdentity.publicKeyJwk,
+      current.settings.showActiveStatus
+    );
+    getShushAndroidBridge()?.startKeepAliveService?.(nextIdentity.rendezvousId);
+    await broadcastProfileToContacts(nextIdentity, current.contacts);
+    notify(`New invite handle: ${nextHandle}`);
+  }, [broadcastProfileToContacts, mutateVault, notify]);
+
+  // Configure Optional App Lock (enable with PIN/Passphrase OR disable back to seamless local unlock)
+  const handleConfigureAppLock = useCallback(
+    async (config: {
+      enabled: boolean;
+      lockMode?: LockMode;
+      newSecret?: string;
+      currentSecret?: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      const current = vaultDataRef.current;
+      const rawDek = dekRef.current;
+      if (!current || !rawDek) return { ok: false, error: 'Vault not ready.' };
+
+      if (config.enabled) {
+        const mode: LockMode = config.lockMode || 'pin';
+        const secret = (config.newSecret || '').trim();
+        if (mode === 'pin' && !/^\d{6}$/.test(secret)) {
+          return { ok: false, error: 'PIN must be exactly 6 digits.' };
+        }
+        if (mode === 'passphrase' && secret.length < 6) {
+          return { ok: false, error: 'Passphrase must be at least 6 characters.' };
+        }
+        const nextVault: VaultData = {
+          ...current,
+          settings: {
+            ...current.settings,
+            appLockEnabled: true,
+            lockMode: mode,
+          },
+        };
+        const env = await saveEncryptedVault(secret, rawDek, nextVault, undefined, undefined, {
+          lockEnabled: true,
+          lockMode: mode,
+          autoUnlockSecretB64: undefined,
+          maxFailedAttempts: nextVault.settings.maxFailedUnlockAttempts || 0,
+        });
+        sessionPinRef.current = secret;
+        fingerprintPinCacheRef.current = secret;
+        vaultDataRef.current = nextVault;
+        setVaultData(nextVault);
+        setVaultEnvelope(env);
+        void refreshSecurityCapabilities();
+        return { ok: true };
+      }
+
+      // Disabling App Lock — verify current PIN/Passphrase first
+      if ((config.currentSecret || '') !== sessionPinRef.current) {
+        return { ok: false, error: 'Current PIN / Passphrase does not match.' };
+      }
+      const autoSecret = generateLocalAutoUnlockSecret();
+      clearDeviceBiometricKey();
+      clearDecoyVault();
+      const nextVault: VaultData = {
+        ...current,
+        settings: {
+          ...current.settings,
+          appLockEnabled: false,
+          fingerprintEnabled: false,
+          biometricPreference: 'pin-only',
+          hasDecoyPin: false,
+        },
+      };
+      const env = await saveEncryptedVault(autoSecret, rawDek, nextVault, undefined, undefined, {
+        lockEnabled: false,
+        lockMode: nextVault.settings.lockMode || 'pin',
+        autoUnlockSecretB64: autoSecret,
+        maxFailedAttempts: 0,
+      });
+      sessionPinRef.current = autoSecret;
+      fingerprintPinCacheRef.current = '';
+      vaultDataRef.current = nextVault;
+      setVaultData(nextVault);
+      setVaultEnvelope(env);
+      void refreshSecurityCapabilities();
+      return { ok: true };
+    },
+    [refreshSecurityCapabilities]
+  );
+
+  // Configure Decoy / Duress PIN (opens an isolated empty decoy vault without erasing real chats)
+  const handleConfigureDecoyPin = useCallback(
+    async (decoySecret: string | null): Promise<{ ok: boolean; error?: string }> => {
+      const current = vaultDataRef.current;
+      if (!current) return { ok: false, error: 'Vault not ready.' };
+      if (!decoySecret) {
+        const updated = clearDecoyVault();
+        if (updated) setVaultEnvelope(updated);
+        mutateVault((prev) => ({
+          ...prev,
+          settings: { ...prev.settings, hasDecoyPin: false },
+        }));
+        return { ok: true };
+      }
+      if (decoySecret === sessionPinRef.current) {
+        return { ok: false, error: 'Decoy PIN must be different from your real PIN.' };
+      }
+      const decoyVault: VaultData = {
+        identity: {
+          ...current.identity,
+          displayName: current.identity.displayName,
+        },
+        contacts: [],
+        blockedContacts: [],
+        messages: {},
+        calls: [],
+        moments: [],
+        momentMemories: [],
+        folders: [],
+        contactRequests: [],
+        customStickers: [],
+        installedStickerPacks: [],
+        recentEmojis: [],
+        settings: {
+          ...current.settings,
+          hasDecoyPin: false,
+        },
+      };
+      const updated = await saveDecoyVault(decoySecret, decoyVault);
+      if (!updated) return { ok: false, error: 'Could not save Decoy PIN.' };
+      setVaultEnvelope(updated);
+      mutateVault((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, hasDecoyPin: true },
+      }));
+      return { ok: true };
+    },
+    [mutateVault]
+  );
+
+  // Inbox organization, folders, lock/archive/mute/pin, contact requests, calls, moments & storage handlers
+  const handleTogglePinContact = useCallback(
+    (contactId: string) => {
+      const current = vaultDataRef.current;
+      if (!current) return;
+      const target = current.contacts.find((c) => c.id === contactId);
+      if (!target) return;
+      if (!target.pinned) {
+        const pinnedCount = current.contacts.filter((c) => c.pinned).length;
+        if (pinnedCount >= 5) {
+          notify('You can pin up to 5 chats.');
+          return;
+        }
+      }
+      mutateVault((prev) => ({
+        ...prev,
+        contacts: prev.contacts.map((c) =>
+          c.id === contactId
+            ? { ...c, pinned: !c.pinned, pinnedAt: !c.pinned ? Date.now() : undefined }
+            : c
+        ),
+      }));
+      hapticTick(8);
+    },
+    [mutateVault, notify]
+  );
+
+  const handleToggleArchiveContact = useCallback(
+    (contactId: string) => {
+      const target = vaultDataRef.current?.contacts.find((c) => c.id === contactId);
+      const nextArchived = !target?.archived;
+      mutateVault((prev) => ({
+        ...prev,
+        contacts: prev.contacts.map((c) =>
+          c.id === contactId ? { ...c, archived: nextArchived, pinned: nextArchived ? false : c.pinned } : c
+        ),
+      }));
+      hapticTick(8);
+      notify(nextArchived ? 'Chat archived.' : 'Chat unarchived.');
+    },
+    [mutateVault, notify]
+  );
+
+  const handleToggleLockContact = useCallback(
+    (contactId: string) => {
+      const current = vaultDataRef.current;
+      if (!current) return;
+      if (!current.settings.appLockEnabled) {
+        notify('Enable App Lock in Settings to lock individual chats.');
+        setActiveTab('settings');
+        return;
+      }
+      const target = current.contacts.find((c) => c.id === contactId);
+      const nextLocked = !target?.locked;
+      mutateVault((prev) => ({
+        ...prev,
+        contacts: prev.contacts.map((c) =>
+          c.id === contactId ? { ...c, locked: nextLocked, pinned: nextLocked ? false : c.pinned } : c
+        ),
+      }));
+      hapticTick(10);
+      notify(nextLocked ? 'Moved to Locked Chats.' : 'Removed from Locked Chats.');
+    },
+    [mutateVault, notify]
+  );
+
+  const handleVerifyLockedChatsAccess = useCallback(async (): Promise<boolean> => {
+    const current = vaultDataRef.current;
+    if (!current?.settings.appLockEnabled) return true;
+    if (vaultEnvelope?.fingerprintEnabled && vaultEnvelope.biometricPreference !== 'pin-only') {
+      const res = await authenticateNativeOrPlatformBiometric({
+        credentialIdB64: vaultEnvelope.webAuthnCredentialId,
+        preferredType: vaultEnvelope.biometricPreference || 'auto',
+        allowDeviceFallback: true,
+      });
+      if (res.ok) return true;
+      if (res.userCanceled) return false;
+    }
+    return true;
+  }, [vaultEnvelope]);
+
+  const handleMuteContact = useCallback(
+    (contactId: string, durationMs: number | null) => {
+      const mutedUntil =
+        durationMs === null ? undefined : durationMs === -1 ? -1 : Date.now() + durationMs;
+      mutateVault((prev) => ({
+        ...prev,
+        contacts: prev.contacts.map((c) => (c.id === contactId ? { ...c, mutedUntil } : c)),
+      }));
+      hapticTick(8);
+      notify(durationMs === null ? 'Notifications unmuted.' : 'Chat muted.');
+    },
+    [mutateVault, notify]
+  );
+
+  const handleSetContactUnread = useCallback(
+    (contactId: string, unread: boolean) => {
+      mutateVault((prev) => ({
+        ...prev,
+        contacts: prev.contacts.map((c) =>
+          c.id === contactId
+            ? { ...c, markedUnread: unread, unreadCount: unread ? Math.max(1, c.unreadCount) : 0 }
+            : c
+        ),
+      }));
+      hapticTick(6);
+    },
+    [mutateVault]
+  );
+
+  const handleMarkAllRead = useCallback(() => {
+    mutateVault((prev) => ({
+      ...prev,
+      contacts: prev.contacts.map((c) => ({ ...c, unreadCount: 0, markedUnread: false })),
+    }));
+    clearShushNotifications();
+    hapticTick(8);
+    notify('All chats marked as read.');
+  }, [mutateVault, notify]);
+
+  const handleDeleteContactChat = useCallback(
+    (contactId: string) => {
+      handleClearConversation(contactId, false);
+    },
+    [handleClearConversation]
+  );
+
+  const handleCreateFolder = useCallback(
+    (name: string) => {
+      const clean = name.trim().slice(0, 20);
+      if (!clean) return;
+      const folder: ChatFolder = {
+        id: `fld-${crypto.randomUUID().slice(0, 8)}`,
+        name: clean,
+        createdAt: Date.now(),
+      };
+      mutateVault((prev) => ({
+        ...prev,
+        folders: [...(prev.folders || []), folder],
+      }));
+      notify(`Created folder "${clean}".`);
+    },
+    [mutateVault, notify]
+  );
+
+  const handleDeleteFolder = useCallback(
+    (folderId: string) => {
+      mutateVault((prev) => ({
+        ...prev,
+        folders: (prev.folders || []).filter((f) => f.id !== folderId),
+        contacts: prev.contacts.map((c) =>
+          c.folderIds?.includes(folderId)
+            ? { ...c, folderIds: c.folderIds.filter((id) => id !== folderId) }
+            : c
+        ),
+      }));
+      notify('Folder deleted.');
+    },
+    [mutateVault, notify]
+  );
+
+  const handleAssignContactFolders = useCallback(
+    (contactId: string, folderIds: string[]) => {
+      mutateVault((prev) => ({
+        ...prev,
+        contacts: prev.contacts.map((c) => (c.id === contactId ? { ...c, folderIds } : c)),
+      }));
+    },
+    [mutateVault]
+  );
+
+  const handleAcceptContactRequest = useCallback(
+    async (requestId: string) => {
+      const current = vaultDataRef.current;
+      if (!current) return;
+      const req = (current.contactRequests || []).find((r) => r.id === requestId);
+      if (!req) return;
+      const fp = formatSafetyFingerprint(await sha256Hex(`fp:${req.rendezvousId}`));
+      const newContact: Contact = {
+        id: `contact-${req.rendezvousId.slice(0, 10)}`,
+        displayName: req.displayName,
+        handle: req.handle,
+        rendezvousId: req.rendezvousId,
+        initials: req.initials,
+        accentTone: req.accentTone,
+        avatarUrl: req.avatarUrl,
+        fingerprint: fp,
+        publicKeyJwk: req.publicKeyJwk,
+        favorite: false,
+        isOnline: true,
+        lastSeenAt: Date.now(),
+        unreadCount: 0,
+        disappearingTimerSec: current.settings.defaultDisappearingTimerSec || 0,
+      };
+      mutateVault((prev) => ({
+        ...prev,
+        contactRequests: (prev.contactRequests || []).filter((r) => r.id !== requestId),
+        contacts: prev.contacts.some((c) => c.rendezvousId === req.rendezvousId)
+          ? prev.contacts
+          : [newContact, ...prev.contacts],
+        messages: {
+          ...prev.messages,
+          [newContact.id]: prev.messages[newContact.id] || [],
+        },
+      }));
+      transportClient.setKnownContacts([
+        newContact.rendezvousId,
+        ...current.contacts.map((c) => c.rendezvousId),
+      ]);
+      void sendMutualContactAdd(current.identity, req.rendezvousId, req.publicKeyJwk, true);
+      void broadcastProfileToContacts(current.identity, [newContact]);
+      hapticTick(10);
+      notify(`Accepted ${req.displayName}.`);
+    },
+    [broadcastProfileToContacts, mutateVault, notify, sendMutualContactAdd]
+  );
+
+  const handleDeleteContactRequest = useCallback(
+    (requestId: string) => {
+      mutateVault((prev) => ({
+        ...prev,
+        contactRequests: (prev.contactRequests || []).filter((r) => r.id !== requestId),
+      }));
+      notify('Request deleted.');
+    },
+    [mutateVault, notify]
+  );
+
+  const handleBlockContactRequest = useCallback(
+    (requestId: string) => {
+      const current = vaultDataRef.current;
+      const req = current?.contactRequests?.find((r) => r.id === requestId);
+      if (!req) return;
+      mutateVault((prev) => ({
+        ...prev,
+        contactRequests: (prev.contactRequests || []).filter((r) => r.id !== requestId),
+        blockedContacts: [
+          {
+            rendezvousId: req.rendezvousId,
+            displayName: req.displayName,
+            handle: req.handle,
+            avatarUrl: req.avatarUrl,
+            initials: req.initials,
+            accentTone: req.accentTone,
+            blockedAt: Date.now(),
+          },
+          ...(prev.blockedContacts || []).filter((b) => b.rendezvousId !== req.rendezvousId),
+        ],
+      }));
+      notify(`Blocked ${req.displayName}.`);
+    },
+    [mutateVault, notify]
+  );
+
+  const handleDeleteCallIds = useCallback(
+    (ids: string[]) => {
+      const set = new Set(ids);
+      mutateVault((prev) => ({
+        ...prev,
+        calls: prev.calls.filter((c) => !set.has(c.id)),
+      }));
+      hapticTick(8);
+    },
+    [mutateVault]
+  );
+
+  const handleToggleMuteContactMoments = useCallback(
+    (contactId: string) => {
+      const target = vaultDataRef.current?.contacts.find((c) => c.id === contactId);
+      const nextMuted = !target?.momentsMuted;
+      mutateVault((prev) => ({
+        ...prev,
+        contacts: prev.contacts.map((c) =>
+          c.id === contactId ? { ...c, momentsMuted: nextMuted } : c
+        ),
+      }));
+      notify(nextMuted ? 'Muted updates from this contact.' : 'Unmuted updates.');
+    },
+    [mutateVault, notify]
+  );
+
+  const handleClearMemory = useCallback(
+    (momentId: string) => {
+      mutateVault((prev) => ({
+        ...prev,
+        momentMemories: (prev.momentMemories || []).filter((m) => m.id !== momentId),
+      }));
+      notify('Removed from Memories.');
+    },
+    [mutateVault, notify]
+  );
+
+  const handlePinHomeScreenShortcut = useCallback(
+    (contact: Contact) => {
+      const ok = getShushAndroidBridge()?.pinContactShortcut?.(
+        contact.id,
+        getContactDisplayName(contact),
+        contact.handle,
+        contact.avatarUrl || ''
+      );
+      if (ok) {
+        notify(`Pinning ${getContactDisplayName(contact)} to Home Screen…`);
+      } else {
+        handleSecureCopy(
+          `${getPublicShareOrigin()}/?invite=${encodeURIComponent(contact.handle)}`,
+          `${getContactDisplayName(contact)} shortcut link`
+        );
+      }
+    },
+    [handleSecureCopy, notify]
+  );
+
+  const handleClearChatMedia = useCallback(
+    (contactId: string) => {
+      const current = vaultDataRef.current;
+      if (!current) return;
+      const msgs = current.messages[contactId] || [];
+      const ids = collectMediaIds(msgs);
+      if (ids.length > 0) void deleteLocalMediaRecords(ids);
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: (prev.messages[contactId] || []).map((m) => ({
+            ...m,
+            attachment: m.attachment
+              ? { ...m.attachment, localMediaId: undefined, hdDownloaded: false }
+              : undefined,
+            voiceNote: m.voiceNote ? { ...m.voiceNote, mediaLocalId: undefined } : undefined,
+          })),
+        },
+      }));
+      notify('Cleared cached media for this chat.');
+    },
+    [mutateVault, notify]
+  );
+
+  const handleClearAllCachedMedia = useCallback(() => {
+    void clearAllLocalMedia();
+    mutateVault((prev) => {
+      const nextMsgs: Record<string, ChatMessage[]> = {};
+      for (const [cid, list] of Object.entries(prev.messages)) {
+        nextMsgs[cid] = list.map((m) => ({
+          ...m,
+          attachment: m.attachment
+            ? { ...m.attachment, localMediaId: undefined, hdDownloaded: false }
+            : undefined,
+          voiceNote: m.voiceNote ? { ...m.voiceNote, mediaLocalId: undefined } : undefined,
+        }));
+      }
+      return { ...prev, messages: nextMsgs };
+    });
+    notify('Cleared all cached media.');
+  }, [mutateVault, notify]);
+
+  const handleResetDataUsage = useCallback(() => {
+    mutateVault((prev) => ({
+      ...prev,
+      dataUsage: {
+        messagesBytes: 0,
+        mediaBytes: 0,
+        p2pBytes: 0,
+        callsBytes: 0,
+        resetAt: Date.now(),
+      },
+    }));
+    notify('Network usage counters reset.');
+  }, [mutateVault, notify]);
+
+  const handleUpdateRetentionDays = useCallback(
+    (days: 0 | 7 | 30) => {
+      mutateVault((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, mediaRetentionDays: days },
+      }));
+      notify(days === 0 ? 'Auto-cleanup turned off.' : `Cached media older than ${days}d will auto-clean.`);
+    },
+    [mutateVault, notify]
+  );
+
+  // Handle shareable call link (?call=handle&mode=voice|video) once unlocked
+  useEffect(() => {
+    if (!vaultData || isLocked || !pendingCallFromUrl) return;
+    const { handle, mode } = pendingCallFromUrl;
+    setPendingCallFromUrl(null);
+    const parsed = parseHandle(handle);
+    if (!parsed) return;
+    void (async () => {
+      const rid = await computeRendezvousId(parsed.username, parsed.specialCode);
+      const existing = vaultDataRef.current?.contacts.find((c) => c.rendezvousId === rid);
+      if (existing) {
+        setActiveTab('calls');
+        void handleStartCall(existing.id, mode);
+      } else {
+        await handleAddContactByHandle(parsed.username, parsed.username, parsed.specialCode);
+        const added = vaultDataRef.current?.contacts.find((c) => c.rendezvousId === rid);
+        if (added) void handleStartCall(added.id, mode);
+      }
+    })();
+  }, [vaultData, isLocked, pendingCallFromUrl, handleStartCall, handleAddContactByHandle]);
+
+  // Handle Android Notification RemoteInput Quick Reply & Mark-as-Read actions
+  useEffect(() => {
+    if (!vaultData || isLocked) return;
+    const processNotifAction = (raw?: string | { action?: string; senderRendezvousId?: string; replyText?: string }) => {
+      if (!raw) return;
+      try {
+        const data = typeof raw === 'string' ? (JSON.parse(raw) as { action?: string; senderRendezvousId?: string; replyText?: string }) : raw;
+        const current = vaultDataRef.current;
+        if (!current || !data.senderRendezvousId) return;
+        const contact = current.contacts.find((c) => c.rendezvousId === data.senderRendezvousId);
+        if (!contact) return;
+        if (data.action === 'quick-reply' && data.replyText?.trim()) {
+          handleSendText(contact.id, data.replyText.trim());
+          handleSetContactUnread(contact.id, false);
+          notify(`Replied to ${getContactDisplayName(contact)}`);
+        } else if (data.action === 'mark-read') {
+          handleSetContactUnread(contact.id, false);
+        }
+      } catch {
+        // Ignore malformed payload
+      }
+    };
+
+    const initialAction = getShushAndroidBridge()?.consumePendingNotificationAction?.();
+    if (initialAction) processNotifAction(initialAction);
+
+    const onNotifAction = (ev: Event) => {
+      processNotifAction((ev as CustomEvent).detail);
+    };
+    window.addEventListener('shush:notification-action', onNotifAction);
+    return () => window.removeEventListener('shush:notification-action', onNotifAction);
+  }, [Boolean(vaultData), isLocked, handleSendText, handleSetContactUnread, notify]);
+
+  // Apply Auto-Cleanup Media Retention Policy on unlock
+  useEffect(() => {
+    if (!vaultData || isLocked) return;
+    const days = vaultData.settings.mediaRetentionDays || 0;
+    if (days <= 0) return;
+    const cutoff = Date.now() - days * DAY_MS;
+    const staleIds: string[] = [];
+    for (const list of Object.values(vaultData.messages)) {
+      for (const m of list) {
+        if (m.timestamp < cutoff) {
+          if (m.attachment?.localMediaId) staleIds.push(m.attachment.localMediaId);
+          if (m.voiceNote?.mediaLocalId) staleIds.push(m.voiceNote.mediaLocalId);
+        }
+      }
+    }
+    if (staleIds.length > 0) {
+      void deleteLocalMediaRecords(staleIds);
+    }
+  }, [Boolean(vaultData), isLocked, vaultData?.settings.mediaRetentionDays]);
 
   // --- New 1-on-1 Personalization, Stickers, GIFs, Ping/Tap, Mood Pulse, Sketch & Watch Sync Handlers ---
 
@@ -2802,6 +4485,499 @@ export default function App() {
     },
     [mutateVault, notify]
   );
+
+  // Edit own text message (synced E2E to peer)
+  const handleEditMessage = useCallback(
+    (contactId: string, messageId: string, newText: string) => {
+      const cleaned = newText.trim();
+      if (!cleaned) return;
+      const currentVault = vaultDataRef.current;
+      if (!currentVault) return;
+      const contact = resolveContactById(currentVault, contactId);
+      const editedAt = Date.now();
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: (prev.messages[contactId] || []).map((m) =>
+            m.id === messageId ? { ...m, text: cleaned, editedAt } : m
+          ),
+        },
+      }));
+      if (contact) {
+        void sendWireControl(contact, {
+          wireAction: 'edit',
+          targetMessageId: messageId,
+          editedText: cleaned,
+          editedAt,
+        });
+      }
+      notify('Message edited.');
+    },
+    [mutateVault, notify, resolveContactById, sendWireControl]
+  );
+
+  // Star / Bookmark message
+  const handleToggleStarMessage = useCallback(
+    (contactId: string, messageId: string) => {
+      let starredNow = false;
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: (prev.messages[contactId] || []).map((m) => {
+            if (m.id !== messageId) return m;
+            starredNow = !m.starred;
+            return { ...m, starred: starredNow };
+          }),
+        },
+      }));
+      notify(starredNow ? 'Message starred.' : 'Removed from starred.');
+    },
+    [mutateVault, notify]
+  );
+
+  // Send In-Chat Poll
+  const handleSendPoll = useCallback(
+    (contactId: string, poll: PollData) => {
+      const currentVault = vaultDataRef.current;
+      if (!currentVault) return;
+      const contact = resolveContactById(currentVault, contactId);
+      if (!contact) return;
+      const now = Date.now();
+      const msg: ChatMessage = {
+        id: `poll-${crypto.randomUUID()}`,
+        chatId: contactId,
+        sender: 'me',
+        type: 'poll',
+        text: poll.question,
+        timestamp: now,
+        status: contact.isSelfNotes ? 'read' : 'queued',
+        reactions: {},
+        poll,
+        expiresAt: contact.disappearingTimerSec
+          ? now + contact.disappearingTimerSec * 1000
+          : undefined,
+      };
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: [...(prev.messages[contactId] || []), msg],
+        },
+      }));
+      void transmitMessage(contact, msg);
+    },
+    [mutateVault, resolveContactById, transmitMessage]
+  );
+
+  // Vote on a Poll (synced E2E)
+  const handleVotePoll = useCallback(
+    (contactId: string, messageId: string, optionId: string) => {
+      const currentVault = vaultDataRef.current;
+      if (!currentVault) return;
+      const contact = resolveContactById(currentVault, contactId);
+      let nextSelectedIds: string[] = [];
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: (prev.messages[contactId] || []).map((m) => {
+            if (m.id !== messageId || !m.poll) return m;
+            const allowMultiple = m.poll.allowMultiple;
+            const options = m.poll.options.map((opt) => {
+              const hasMe = opt.voterIds.includes('me');
+              if (opt.id === optionId) {
+                return {
+                  ...opt,
+                  voterIds: hasMe ? opt.voterIds.filter((v) => v !== 'me') : [...opt.voterIds, 'me'],
+                };
+              }
+              if (!allowMultiple && hasMe) {
+                return { ...opt, voterIds: opt.voterIds.filter((v) => v !== 'me') };
+              }
+              return opt;
+            });
+            nextSelectedIds = options.filter((o) => o.voterIds.includes('me')).map((o) => o.id);
+            return { ...m, poll: { ...m.poll, options } };
+          }),
+        },
+      }));
+      if (contact) {
+        void sendWireControl(contact, {
+          wireAction: 'poll-vote',
+          targetMessageId: messageId,
+          pollOptionIds: nextSelectedIds,
+        });
+      }
+    },
+    [mutateVault, resolveContactById, sendWireControl]
+  );
+
+  // Send Encrypted Location Card
+  const handleSendLocation = useCallback(
+    (contactId: string, location: LocationData) => {
+      const currentVault = vaultDataRef.current;
+      if (!currentVault) return;
+      const contact = resolveContactById(currentVault, contactId);
+      if (!contact) return;
+      const now = Date.now();
+      const msg: ChatMessage = {
+        id: `loc-${crypto.randomUUID()}`,
+        chatId: contactId,
+        sender: 'me',
+        type: 'location',
+        text: location.label || `${location.latitude.toFixed(5)}, ${location.longitude.toFixed(5)}`,
+        timestamp: now,
+        status: contact.isSelfNotes ? 'read' : 'queued',
+        reactions: {},
+        location,
+        expiresAt: contact.disappearingTimerSec
+          ? now + contact.disappearingTimerSec * 1000
+          : undefined,
+      };
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: [...(prev.messages[contactId] || []), msg],
+        },
+      }));
+      void transmitMessage(contact, msg);
+    },
+    [mutateVault, resolveContactById, transmitMessage]
+  );
+
+  // Send Contact Card
+  const handleSendContactCard = useCallback(
+    (contactId: string, shared: Contact) => {
+      const currentVault = vaultDataRef.current;
+      if (!currentVault) return;
+      const contact = resolveContactById(currentVault, contactId);
+      if (!contact) return;
+      const card: ContactCardData = {
+        displayName: shared.displayName,
+        handle: shared.handle,
+        rendezvousId: shared.rendezvousId,
+        fingerprint: shared.fingerprint,
+        avatarUrl: shared.avatarUrl,
+        initials: shared.initials,
+        accentTone: shared.accentTone,
+      };
+      const now = Date.now();
+      const msg: ChatMessage = {
+        id: `ccard-${crypto.randomUUID()}`,
+        chatId: contactId,
+        sender: 'me',
+        type: 'contact-card',
+        text: shared.displayName,
+        timestamp: now,
+        status: contact.isSelfNotes ? 'read' : 'queued',
+        reactions: {},
+        contactCard: card,
+        expiresAt: contact.disappearingTimerSec
+          ? now + contact.disappearingTimerSec * 1000
+          : undefined,
+      };
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: [...(prev.messages[contactId] || []), msg],
+        },
+      }));
+      void transmitMessage(contact, msg);
+    },
+    [mutateVault, resolveContactById, transmitMessage]
+  );
+
+  // Send Circular Round Video Note
+  const handleSendVideoNote = useCallback(
+    async (contactId: string, blob: Blob, durationSec: number, posterDataUrl?: string) => {
+      const currentVault = vaultDataRef.current;
+      if (!currentVault) return;
+      const contact = resolveContactById(currentVault, contactId);
+      if (!contact) return;
+      const msgId = `vnote-${crypto.randomUUID()}`;
+      const localId = `vnote_${msgId}`;
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.readAsDataURL(blob);
+      });
+      await putLocalMediaRecord(localId, dataUrl);
+      const now = Date.now();
+      const msg: ChatMessage = {
+        id: msgId,
+        chatId: contactId,
+        sender: 'me',
+        type: 'video-note',
+        text: '',
+        timestamp: now,
+        status: contact.isSelfNotes ? 'read' : 'queued',
+        reactions: {},
+        expiresAt: contact.disappearingTimerSec
+          ? now + contact.disappearingTimerSec * 1000
+          : undefined,
+        videoNote: {
+          durationSec,
+          localMediaId: localId,
+          mimeType: blob.type || 'video/webm',
+          posterDataUrl,
+        },
+      };
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: [...(prev.messages[contactId] || []), msg],
+        },
+      }));
+      if (!contact.isSelfNotes) {
+        void transmitMessage(contact, msg, {
+          videoNote: {
+            durationSec,
+            videoDataUrl: dataUrl,
+            mimeType: blob.type || 'video/webm',
+            posterDataUrl,
+          },
+        });
+      }
+    },
+    [mutateVault, resolveContactById, transmitMessage]
+  );
+
+  // Mark View-Once media as opened & burn media locally + notify sender
+  const handleMarkViewOnceOpened = useCallback(
+    (contactId: string, messageId: string) => {
+      const currentVault = vaultDataRef.current;
+      if (!currentVault) return;
+      const contact = resolveContactById(currentVault, contactId);
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: (prev.messages[contactId] || []).map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  viewOnceOpened: true,
+                  attachment: m.attachment
+                    ? {
+                        ...m.attachment,
+                        lightDataUrl: undefined,
+                        microPreviewDataUrl: undefined,
+                        localMediaId: undefined,
+                      }
+                    : undefined,
+                }
+              : m
+          ),
+        },
+      }));
+      if (contact && !contact.isSelfNotes) {
+        void sendWireControl(contact, {
+          wireAction: 'view-once-opened',
+          targetMessageId: messageId,
+        });
+      }
+    },
+    [mutateVault, resolveContactById, sendWireControl]
+  );
+
+  // Per-Chat Disappearing Messages Timer (synced E2E)
+  const handleSetDisappearingTimer = useCallback(
+    (contactId: string, timerSec: DisappearingTimerSec) => {
+      const currentVault = vaultDataRef.current;
+      if (!currentVault) return;
+      const contact = resolveContactById(currentVault, contactId);
+      mutateVault((prev) => ({
+        ...prev,
+        contacts: prev.contacts.map((c) =>
+          c.id === contactId ? { ...c, disappearingTimerSec: timerSec } : c
+        ),
+      }));
+      if (contact && !contact.isSelfNotes) {
+        void sendWireControl(contact, {
+          wireAction: 'disappearing-timer',
+          disappearingTimerSec: timerSec,
+        });
+      }
+      notify(timerSec > 0 ? 'Disappearing messages enabled.' : 'Disappearing messages turned off.');
+    },
+    [mutateVault, notify, resolveContactById, sendWireControl]
+  );
+
+  // Per-Chat Wallpaper & Global Chat Font Size
+  const handleSetChatWallpaper = useCallback(
+    (contactId: string, wallpaper: ChatWallpaperId, customUrl?: string) => {
+      mutateVault((prev) => {
+        if (contactId === SAVED_MESSAGES_CONTACT_ID) {
+          return {
+            ...prev,
+            settings: { ...prev.settings, defaultChatWallpaper: wallpaper },
+          };
+        }
+        return {
+          ...prev,
+          contacts: prev.contacts.map((c) =>
+            c.id === contactId
+              ? {
+                  ...c,
+                  chatWallpaper: wallpaper,
+                  customWallpaperUrl: wallpaper === 'custom' ? customUrl || c.customWallpaperUrl : undefined,
+                }
+              : c
+          ),
+        };
+      });
+    },
+    [mutateVault]
+  );
+
+  const handleSetChatFontSize = useCallback(
+    (size: ChatFontSize) => {
+      mutateVault((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, chatFontSize: size },
+      }));
+    },
+    [mutateVault]
+  );
+
+  // Save Voice Note Transcript locally
+  const handleSaveVoiceTranscript = useCallback(
+    (contactId: string, messageId: string, transcript: string) => {
+      mutateVault((prev) => ({
+        ...prev,
+        messages: {
+          ...prev.messages,
+          [contactId]: (prev.messages[contactId] || []).map((m) =>
+            m.id === messageId && m.voiceNote
+              ? { ...m, voiceNote: { ...m.voiceNote, transcript } }
+              : m
+          ),
+        },
+      }));
+    },
+    [mutateVault]
+  );
+
+  // Schedule Message & Cancel Scheduled Message
+  const handleScheduleMessage = useCallback(
+    (contactId: string, text: string, scheduledFor: number, replyTo?: ReplyRef, silent?: boolean) => {
+      const cleaned = text.trim();
+      if (!cleaned) return;
+      const item: ScheduledMessageItem = {
+        id: `sched-${crypto.randomUUID()}`,
+        contactId,
+        text: cleaned,
+        scheduledFor,
+        replyTo,
+        silent,
+        createdAt: Date.now(),
+      };
+      mutateVault((prev) => ({
+        ...prev,
+        scheduledMessages: [...(prev.scheduledMessages || []), item],
+      }));
+      notify(
+        `Scheduled for ${new Date(scheduledFor).toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+        })}.`
+      );
+    },
+    [mutateVault, notify]
+  );
+
+  const handleCancelScheduledMessage = useCallback(
+    (scheduledId: string) => {
+      mutateVault((prev) => ({
+        ...prev,
+        scheduledMessages: (prev.scheduledMessages || []).filter((s) => s.id !== scheduledId),
+      }));
+      notify('Scheduled message canceled.');
+    },
+    [mutateVault, notify]
+  );
+
+  // Add Contact directly from a shared Contact Card
+  const handleAddContactFromCard = useCallback(
+    (card: ContactCardData) => {
+      const current = vaultDataRef.current;
+      if (!current) return;
+      const existing = current.contacts.find((c) => c.rendezvousId === card.rendezvousId);
+      if (existing) {
+        setOpenChatId(existing.id);
+        return;
+      }
+      const newContact: Contact = {
+        id: `peer-${card.rendezvousId.slice(0, 10)}`,
+        displayName: card.displayName,
+        handle: card.handle,
+        rendezvousId: card.rendezvousId,
+        avatarUrl: card.avatarUrl,
+        initials: card.initials || card.displayName.slice(0, 2).toUpperCase(),
+        accentTone: card.accentTone || 'from-cyan-500 to-indigo-500',
+        fingerprint: card.fingerprint || '',
+        favorite: false,
+        isOnline: false,
+        unreadCount: 0,
+      };
+      mutateVault((prev) => ({
+        ...prev,
+        contacts: [newContact, ...prev.contacts],
+        messages: { ...prev.messages, [newContact.id]: prev.messages[newContact.id] || [] },
+      }));
+      void sendMutualContactAdd(current.identity, card.rendezvousId, undefined, false);
+      setOpenChatId(newContact.id);
+      notify(`Added ${card.displayName}.`);
+    },
+    [mutateVault, notify, sendMutualContactAdd]
+  );
+
+  // Background sweeper: expire Disappearing Messages + dispatch due Scheduled Messages
+  useEffect(() => {
+    if (!vaultData || isLocked) return;
+    const timer = window.setInterval(() => {
+      const current = vaultDataRef.current;
+      if (!current) return;
+      const now = Date.now();
+
+      // 1. Expire disappearing messages
+      let hasExpired = false;
+      for (const list of Object.values(current.messages)) {
+        if (list.some((m) => m.expiresAt && m.expiresAt <= now)) {
+          hasExpired = true;
+          break;
+        }
+      }
+      if (hasExpired) {
+        mutateVault((prev) => {
+          const nextMsgs: Record<string, ChatMessage[]> = {};
+          for (const [cid, list] of Object.entries(prev.messages)) {
+            nextMsgs[cid] = list.filter((m) => !m.expiresAt || m.expiresAt > now);
+          }
+          return { ...prev, messages: nextMsgs };
+        });
+      }
+
+      // 2. Dispatch due scheduled messages
+      const due = (current.scheduledMessages || []).filter((s) => s.scheduledFor <= now);
+      if (due.length > 0) {
+        const dueIds = new Set(due.map((d) => d.id));
+        mutateVault((prev) => ({
+          ...prev,
+          scheduledMessages: (prev.scheduledMessages || []).filter((s) => !dueIds.has(s.id)),
+        }));
+        due.forEach((item) => {
+          handleSendText(item.contactId, item.text, item.replyTo, { silent: item.silent });
+        });
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [vaultData?.identity.rendezvousId, isLocked, mutateVault, handleSendText]);
 
   const handleSendPingTap = useCallback(
     (contactId: string, kind: PingKind) => {
@@ -2938,7 +5114,7 @@ export default function App() {
     (contactId: string, dataUrl: string) => {
       const current = vaultDataRef.current;
       if (!current) return;
-      const contact = current.contacts.find((c) => c.id === contactId);
+      const contact = resolveContactById(current, contactId);
       if (!contact) return;
 
       const msg: ChatMessage = {
@@ -2948,7 +5124,7 @@ export default function App() {
         type: 'sketch',
         text: 'Sketch',
         timestamp: Date.now(),
-        status: 'queued',
+        status: contact.isSelfNotes ? 'read' : 'queued',
         reactions: {},
         attachment: {
           fileName: 'sketch.png',
@@ -2969,14 +5145,14 @@ export default function App() {
       void transmitMessage(contact, msg);
       notify('Sketch sent.');
     },
-    [mutateVault, notify, transmitMessage]
+    [mutateVault, notify, resolveContactById, transmitMessage]
   );
 
   const handleSendSticker = useCallback(
     (contactId: string, dataUrl: string, label?: string) => {
       const current = vaultDataRef.current;
       if (!current) return;
-      const contact = current.contacts.find((c) => c.id === contactId);
+      const contact = resolveContactById(current, contactId);
       if (!contact) return;
 
       const msg: ChatMessage = {
@@ -2986,7 +5162,7 @@ export default function App() {
         type: 'sticker',
         text: label || 'Sticker',
         timestamp: Date.now(),
-        status: 'queued',
+        status: contact.isSelfNotes ? 'read' : 'queued',
         reactions: {},
         attachment: {
           fileName: `${label || 'sticker'}.png`,
@@ -3006,14 +5182,14 @@ export default function App() {
       }));
       void transmitMessage(contact, msg);
     },
-    [mutateVault, transmitMessage]
+    [mutateVault, resolveContactById, transmitMessage]
   );
 
   const handleSendGif = useCallback(
     (contactId: string, gifUrl: string, title: string) => {
       const current = vaultDataRef.current;
       if (!current) return;
-      const contact = current.contacts.find((c) => c.id === contactId);
+      const contact = resolveContactById(current, contactId);
       if (!contact) return;
 
       const msg: ChatMessage = {
@@ -3023,7 +5199,7 @@ export default function App() {
         type: 'gif',
         text: title || 'GIF',
         timestamp: Date.now(),
-        status: 'queued',
+        status: contact.isSelfNotes ? 'read' : 'queued',
         reactions: {},
         attachment: {
           fileName: 'animation.gif',
@@ -3043,7 +5219,7 @@ export default function App() {
       }));
       void transmitMessage(contact, msg);
     },
-    [mutateVault, transmitMessage]
+    [mutateVault, resolveContactById, transmitMessage]
   );
 
   const handleShareCustomPack = useCallback(
@@ -3172,13 +5348,16 @@ export default function App() {
     }
   }, []);
 
-  // Unlock Handlers (Real Hardware BiometricPrompt + Android Keystore / Strict WebAuthn + 6-digit PIN)
+  // Unlock Handlers (Real Hardware BiometricPrompt + Android Keystore / Strict WebAuthn + PIN/Passphrase + Decoy Vault)
   const handleUnlockWithPin = async (pin: string) => {
     if (!vaultEnvelope) throw new Error('No account found');
-    const { rawDek, vaultData: unlocked } = await unlockEncryptedVault(pin, vaultEnvelope);
+    const { rawDek, vaultData: unlocked, isDecoy } = await unlockEncryptedVault(pin, vaultEnvelope);
     dekRef.current = rawDek;
     sessionPinRef.current = pin;
-    fingerprintPinCacheRef.current = pin;
+    isDecoySessionRef.current = Boolean(isDecoy);
+    if (!isDecoy) {
+      fingerprintPinCacheRef.current = pin;
+    }
     setVaultData(dedupeVaultData(unlocked));
     setIsLocked(false);
     void refreshSecurityCapabilities();
@@ -3253,8 +5432,19 @@ export default function App() {
   };
 
   const totalUnread = useMemo(
-    () => (vaultData?.contacts || []).reduce((sum, c) => sum + c.unreadCount, 0),
+    () =>
+      (vaultData?.contacts || [])
+        .filter((c) => !c.archived && !c.locked)
+        .reduce((sum, c) => sum + (c.unreadCount || (c.markedUnread ? 1 : 0)), 0),
     [vaultData?.contacts]
+  );
+
+  const missedCallsCount = useMemo(
+    () =>
+      (vaultData?.calls || []).filter(
+        (c) => c.direction === 'missed' && Date.now() - c.timestamp < 24 * 60 * 60 * 1000
+      ).length,
+    [vaultData?.calls]
   );
 
   const unseenMomentOwnerIds = useMemo(() => {
@@ -3268,10 +5458,16 @@ export default function App() {
     return set;
   }, [vaultData?.moments]);
 
-  const activeContact = useMemo(
-    () => (openChatId && vaultData ? vaultData.contacts.find((c) => c.id === openChatId) || null : null),
-    [openChatId, vaultData]
-  );
+  const savedMessagesContact = useMemo<Contact | null>(() => {
+    if (!vaultData) return null;
+    return resolveContactById(vaultData, SAVED_MESSAGES_CONTACT_ID);
+  }, [resolveContactById, vaultData]);
+
+  const activeContact = useMemo(() => {
+    if (!openChatId || !vaultData) return null;
+    if (openChatId === SAVED_MESSAGES_CONTACT_ID) return savedMessagesContact;
+    return vaultData.contacts.find((c) => c.id === openChatId) || null;
+  }, [openChatId, savedMessagesContact, vaultData]);
 
   const activeCallContact = useMemo(
     () =>
@@ -3377,9 +5573,33 @@ export default function App() {
                         onPrewarmPeer={handlePrewarmPeer}
                         onTypingChange={handleTypingChange}
                         onSendText={handleSendText}
-                        onSendVoice={(cid, dur, wf, url) => void handleSendVoice(cid, dur, wf, url)}
+                        onSendVoice={(cid, dur, wf, url, transcript) =>
+                          void handleSendVoice(cid, dur, wf, url, transcript)
+                        }
                         onSendPhoto={(cid, payload) => void handleSendPhoto(cid, payload)}
                         onSendFile={(cid, payload) => void handleSendFile(cid, payload)}
+                        onEditMessage={handleEditMessage}
+                        onToggleStarMessage={handleToggleStarMessage}
+                        onSendPoll={handleSendPoll}
+                        onVotePoll={handleVotePoll}
+                        onSendLocation={handleSendLocation}
+                        onSendContactCard={handleSendContactCard}
+                        onSendVideoNote={(cid, blob, dur, poster) =>
+                          void handleSendVideoNote(cid, blob, dur, poster)
+                        }
+                        onMarkViewOnceOpened={handleMarkViewOnceOpened}
+                        onSetDisappearingTimer={handleSetDisappearingTimer}
+                        onSetChatWallpaper={handleSetChatWallpaper}
+                        chatFontSize={vaultData.settings.chatFontSize || 'md'}
+                        defaultChatWallpaper={vaultData.settings.defaultChatWallpaper || 'none'}
+                        onSetChatFontSize={handleSetChatFontSize}
+                        scheduledMessages={(vaultData.scheduledMessages || []).filter(
+                          (s) => s.contactId === activeContact.id
+                        )}
+                        onScheduleMessage={handleScheduleMessage}
+                        onCancelScheduledMessage={handleCancelScheduledMessage}
+                        onSaveVoiceTranscript={handleSaveVoiceTranscript}
+                        onAddContactFromCard={handleAddContactFromCard}
                         onSendSticker={handleSendSticker}
                         onSendGif={handleSendGif}
                         onSendSketchSnapshot={handleSendSketchSnapshot}
@@ -3401,6 +5621,14 @@ export default function App() {
                         onSaveNickname={handleSaveNickname}
                         onUpgradePhotoToHd={handleUpgradePhotoToHd}
                         onDownloadFileAttachment={handleDownloadFileAttachment}
+                        onRetryVoiceDownload={handleRetryVoiceDownload}
+                        onPauseP2PTransfer={(tid) => p2pFileEngine.pauseTransfer(tid)}
+                        onResumeP2PTransfer={(tid) => p2pFileEngine.resumeTransfer(tid)}
+                        onCancelP2PTransfer={(tid) => p2pFileEngine.cancelTransfer(tid)}
+                        onMarkAttachmentSaved={handleMarkAttachmentSaved}
+                        onRemoveLocalAttachmentCopy={(cid, mid) =>
+                          void handleRemoveLocalAttachmentCopy(cid, mid)
+                        }
                         onToggleReaction={(cid, mid, emoji) =>
                           mutateVault((prev) => ({
                             ...prev,
@@ -3484,16 +5712,25 @@ export default function App() {
                             );
                           } else if (message.type === 'file' && message.attachment) {
                             const localId = message.attachment.localMediaId;
-                            void (localId ? getLocalMediaRecord(localId) : Promise.resolve(null)).then(
-                              (data) => {
-                                const url = data || message.attachment?.lightDataUrl || '';
-                                if (url) {
+                            void (localId ? getLocalMediaBlob(localId) : Promise.resolve(null)).then(
+                              (blob) => {
+                                if (blob) {
                                   void handleSendFile(targetId, {
                                     fileName: message.attachment?.fileName || 'file',
-                                    fileSizeBytes: message.attachment?.fileSizeBytes || url.length,
+                                    fileSizeBytes: blob.size || message.attachment?.fileSizeBytes || 0,
                                     mimeType:
-                                      message.attachment?.mimeType || 'application/octet-stream',
-                                    dataUrl: url,
+                                      message.attachment?.mimeType || blob.type || 'application/octet-stream',
+                                    file: blob,
+                                  });
+                                } else if (message.attachment?.lightDataUrl) {
+                                  void handleSendFile(targetId, {
+                                    fileName: message.attachment.fileName || 'file',
+                                    fileSizeBytes:
+                                      message.attachment.fileSizeBytes ||
+                                      message.attachment.lightDataUrl.length,
+                                    mimeType:
+                                      message.attachment.mimeType || 'application/octet-stream',
+                                    dataUrl: message.attachment.lightDataUrl,
                                   });
                                 } else {
                                   handleSendText(
@@ -3526,42 +5763,63 @@ export default function App() {
                         onBeforeExternalPicker={() => {
                           suppressNextLeaveLockUntilRef.current = Date.now() + 90_000;
                         }}
+                        focusMessageId={focusMessageId}
                       />
                     ) : activeTab === 'chats' ? (
                       <ChatListTab
                         key="tab-chats"
                         identity={vaultData.identity}
                         contacts={vaultData.contacts}
-                        messagesByChat={vaultData.messages}
-                        unseenMomentOwnerIds={unseenMomentOwnerIds}
-                        isOnline={isOnline}
+                        messages={vaultData.messages}
+                        moments={vaultData.moments}
+                        folders={vaultData.folders || []}
+                        contactRequests={vaultData.contactRequests || []}
+                        appLockEnabled={Boolean(vaultData.settings.appLockEnabled)}
+                        showActiveNowRail={vaultData.settings.showActiveNowRail !== false}
                         connectionState={connectionState}
-                        showActiveStatus={vaultData.settings.showActiveStatus}
-                        onSelectChat={handleSelectChat}
+                        savedMessagesContactId={SAVED_MESSAGES_CONTACT_ID}
+                        scrollSignal={chatsScrollSignal}
+                        onOpenChat={handleSelectChat}
                         onOpenAddContact={() => setAddContactOpen(true)}
-                        onOpenMoments={() => setActiveTab('moments')}
-                        onRetryConnect={() => {
-                          transportClient.reconnectNow();
-                          notify('Reconnecting…');
+                        onOpenStarredHub={() => setStarredHubOpen(true)}
+                        onOpenContactsDirectory={() => setContactsDirectoryOpen(true)}
+                        onLockVault={lockVault}
+                        onPromptSetupLock={() => {
+                          setActiveTab('settings');
+                          notify('Enable App Lock anytime in Settings.');
                         }}
-                        onLockNow={lockVault}
-                        onShareInvite={handleShareInvite}
-                        onSecureCopy={handleSecureCopy}
-                        onSaveNickname={handleSaveNickname}
-                        onClearConversation={handleClearConversation}
-                        onBlockContact={handleBlockContact}
-                        onRemoveContact={handleRemoveContact}
+                        onRefreshConnection={() => {
+                          transportClient.reconnectNow();
+                          notify('Refreshing encrypted relay…');
+                        }}
+                        onVerifyLockedChatsAccess={handleVerifyLockedChatsAccess}
+                        onTogglePinContact={handleTogglePinContact}
+                        onToggleArchiveContact={handleToggleArchiveContact}
+                        onToggleLockContact={handleToggleLockContact}
+                        onMuteContact={handleMuteContact}
+                        onSetContactUnread={handleSetContactUnread}
+                        onMarkAllRead={handleMarkAllRead}
+                        onDeleteContactChat={handleDeleteContactChat}
+                        onCreateFolder={handleCreateFolder}
+                        onDeleteFolder={handleDeleteFolder}
+                        onAssignContactFolders={handleAssignContactFolders}
+                        onAcceptContactRequest={(reqId) => void handleAcceptContactRequest(reqId)}
+                        onDeleteContactRequest={handleDeleteContactRequest}
+                        onBlockContactRequest={handleBlockContactRequest}
+                        onPinHomeScreenShortcut={handlePinHomeScreenShortcut}
                       />
                     ) : activeTab === 'calls' ? (
                       <CallsTab
                         key="tab-calls"
+                        identity={vaultData.identity}
                         calls={vaultData.calls}
                         contacts={vaultData.contacts}
-                        showActiveStatus={vaultData.settings.showActiveStatus}
-                        onStartCall={handleStartCall}
-                        onDeleteCall={handleDeleteCall}
+                        onStartCall={(cid, mode) => void handleStartCall(cid, mode)}
                         onClearCalls={handleClearCalls}
-                        onOpenAddContact={() => setAddContactOpen(true)}
+                        onDeleteCallIds={handleDeleteCallIds}
+                        onSendQuickReply={(cid, text) => handleSendText(cid, text)}
+                        onOpenChat={(cid) => handleSelectChat(cid)}
+                        onNotify={notify}
                       />
                     ) : activeTab === 'moments' ? (
                       <MomentsTab
@@ -3569,14 +5827,16 @@ export default function App() {
                         identity={vaultData.identity}
                         contacts={vaultData.contacts}
                         moments={vaultData.moments}
-                        batterySaver={powerNet.effectiveBatterySaver}
-                        bandwidthSaver={powerNet.effectiveBandwidthSaver}
-                        onPublishMoment={(img, cap, life) => void handlePublishMoment(img, cap, life)}
+                        momentMemories={vaultData.momentMemories || []}
+                        onPublishMoment={(payload) => void handlePublishMoment(payload)}
                         onMarkMomentSeen={handleMarkMomentSeen}
                         onReactToMoment={handleReactToMoment}
-                        onReplyToMoment={handleReplyToMoment}
-                        onDismissSeenMoment={handleDismissSeenMoment}
-                        onDeleteOwnMoment={handleDeleteOwnMoment}
+                        onReplyToMoment={(moment, replyText) =>
+                          handleReplyToMoment(moment.ownerId, moment, replyText)
+                        }
+                        onDeleteMoment={handleDeleteOwnMoment}
+                        onToggleMuteContactMoments={handleToggleMuteContactMoments}
+                        onClearMemory={handleClearMemory}
                         onNotify={notify}
                       />
                     ) : (
@@ -3594,21 +5854,40 @@ export default function App() {
                             settings: { ...prev.settings, ...patch },
                           }))
                         }
-                        onChangePin={async (newPin) => {
+                        onConfigureAppLock={handleConfigureAppLock}
+                        onConfigureDecoyPin={handleConfigureDecoyPin}
+                        onChangePin={async (newPin, newLockMode) => {
                           if (!dekRef.current || !vaultDataRef.current) return;
+                          const mode = newLockMode || vaultDataRef.current.settings.lockMode || 'pin';
                           sessionPinRef.current = newPin;
                           fingerprintPinCacheRef.current = newPin;
                           if (vaultDataRef.current.settings.fingerprintEnabled) {
                             syncNativeBiometricPin(newPin);
                           }
+                          const nextVault: VaultData = {
+                            ...vaultDataRef.current,
+                            settings: {
+                              ...vaultDataRef.current.settings,
+                              appLockEnabled: true,
+                              lockMode: mode,
+                            },
+                          };
                           const env = await saveEncryptedVault(
                             newPin,
                             dekRef.current,
-                            vaultDataRef.current
+                            nextVault,
+                            undefined,
+                            undefined,
+                            {
+                              lockEnabled: true,
+                              lockMode: mode,
+                              maxFailedAttempts: nextVault.settings.maxFailedUnlockAttempts || 0,
+                            }
                           );
+                          setVaultData(nextVault);
                           setVaultEnvelope(env);
                           void refreshSecurityCapabilities();
-                          notify('PIN updated.');
+                          notify(mode === 'passphrase' ? 'Passphrase updated.' : 'PIN updated.');
                         }}
                         onMarkBackedUp={() =>
                           mutateVault((prev) => ({
@@ -3619,14 +5898,25 @@ export default function App() {
                         onRestoreBackupData={async (restored) => {
                           if (!dekRef.current || !sessionPinRef.current) return;
                           const normalized = dedupeVaultData(restored);
+                          const lockEnabled = Boolean(normalized.settings.appLockEnabled);
                           const env = await saveEncryptedVault(
                             sessionPinRef.current,
                             dekRef.current,
-                            normalized
+                            normalized,
+                            undefined,
+                            undefined,
+                            {
+                              lockEnabled,
+                              lockMode: normalized.settings.lockMode || 'pin',
+                              autoUnlockSecretB64: lockEnabled ? undefined : sessionPinRef.current,
+                              maxFailedAttempts: normalized.settings.maxFailedUnlockAttempts || 0,
+                            }
                           );
                           setVaultEnvelope(env);
                           setVaultData(normalized);
                         }}
+                        onOpenStarredHub={() => setStarredHubOpen(true)}
+                        onOpenStorageManager={() => setStorageManagerOpen(true)}
                         onLockNow={lockVault}
                         onWipeVault={() => void handleWipeVault()}
                         onUnblockContact={handleUnblockContact}
@@ -3641,7 +5931,7 @@ export default function App() {
                 {!openChatId && (
                   <nav
                     aria-label="Primary navigation"
-                    className="shrink-0 min-h-[78px] pt-2.5 pb-[calc(1.2rem+env(safe-area-inset-bottom))] px-3 bg-[var(--shush-bg)]/98 backdrop-blur-md border-t border-[var(--shush-border)]/80 grid grid-cols-4 items-center z-30"
+                    className="shrink-0 min-h-[64px] pt-1.5 pb-[calc(0.55rem+env(safe-area-inset-bottom))] px-2.5 bg-[var(--shush-bg)]/96 backdrop-blur-md border-t border-[var(--shush-border)]/75 grid grid-cols-4 items-center z-30"
                   >
                     {navItems.map((item) => {
                       const Icon = item.icon;
@@ -3652,29 +5942,38 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             hapticTick(6);
-                            setActiveTab(item.id);
+                            if (item.id === 'chats' && activeTab === 'chats') {
+                              setChatsScrollSignal((s) => s + 1);
+                            } else {
+                              setActiveTab(item.id);
+                            }
                           }}
-                          className="relative min-h-[54px] flex flex-col items-center justify-center gap-1.5 transition-colors active:scale-95"
+                          className="relative min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors active:scale-95"
                         >
                           <div
-                            className={`relative w-16 h-9 rounded-full flex items-center justify-center transition-colors ${
+                            className={`relative w-14 h-8 rounded-full flex items-center justify-center transition-colors ${
                               active
                                 ? 'bg-[var(--shush-accent-soft)] text-[var(--shush-accent)]'
                                 : 'text-[var(--shush-muted)] hover:text-[var(--shush-fg)]'
                             }`}
                           >
-                            <Icon className="w-[25px] h-[25px]" active={active} />
+                            <Icon className="w-[22px] h-[22px]" active={active} />
                             {item.id === 'chats' && totalUnread > 0 && (
-                              <span className="absolute -top-0.5 right-1.5 min-w-[19px] h-[19px] px-1 rounded-full shush-brand-gradient text-[var(--shush-accent-fg)] text-[10.5px] font-mono font-bold tabular-nums flex items-center justify-center">
-                                {totalUnread}
+                              <span className="absolute -top-0.5 right-1 min-w-[18px] h-[18px] px-1 rounded-full shush-brand-gradient text-[var(--shush-accent-fg)] text-[10px] font-mono font-bold tabular-nums flex items-center justify-center">
+                                {totalUnread > 99 ? '99+' : totalUnread}
+                              </span>
+                            )}
+                            {item.id === 'calls' && missedCallsCount > 0 && (
+                              <span className="absolute -top-0.5 right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-mono font-bold tabular-nums flex items-center justify-center">
+                                {missedCallsCount > 99 ? '99+' : missedCallsCount}
                               </span>
                             )}
                             {item.id === 'moments' && unseenMomentOwnerIds.size > 0 && (
-                              <span className="absolute top-1 right-2.5 w-2.5 h-2.5 rounded-full bg-[var(--shush-accent)]" />
+                              <span className="absolute top-1 right-2.5 w-2 h-2 rounded-full bg-[var(--shush-accent)]" />
                             )}
                           </div>
                           <span
-                            className={`text-[11.5px] leading-none tracking-tight ${
+                            className={`text-[11px] leading-none tracking-tight ${
                               active
                                 ? 'font-semibold text-[var(--shush-fg)]'
                                 : 'font-medium text-[var(--shush-muted)]'
@@ -3691,13 +5990,16 @@ export default function App() {
             )}
 
             <AnimatePresence>
-              {pendingExternalShare && vaultData && !isLocked && (
+              {(pendingExternalShare || pendingExternalMediaShare) && vaultData && !isLocked && (
                 <motion.div
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
                   exit={{ opacity: 0 }}
                   className="absolute inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end justify-center p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
-                  onClick={() => setPendingExternalShare('')}
+                  onClick={() => {
+                    setPendingExternalShare('');
+                    setPendingExternalMediaShare(null);
+                  }}
                 >
                   <motion.div
                     initial={{ y: 36, opacity: 0 }}
@@ -3709,15 +6011,18 @@ export default function App() {
                     <div className="flex items-center justify-between">
                       <div>
                         <h3 className="text-sm font-semibold text-[var(--shush-fg)]">
-                          Share to Shush Contact
+                          Share to Shush
                         </h3>
                         <p className="text-[11px] text-[var(--shush-muted)]">
-                          Choose who should receive this shared content
+                          Choose Saved Messages or any contact
                         </p>
                       </div>
                       <button
                         type="button"
-                        onClick={() => setPendingExternalShare('')}
+                        onClick={() => {
+                          setPendingExternalShare('');
+                          setPendingExternalMediaShare(null);
+                        }}
                         className="w-8 h-8 rounded-full bg-[var(--shush-elevated)] flex items-center justify-center text-[var(--shush-muted)]"
                         aria-label="Cancel share"
                       >
@@ -3725,61 +6030,113 @@ export default function App() {
                       </button>
                     </div>
 
-                    <div className="p-3 rounded-2xl bg-[var(--shush-bg)] border border-[var(--shush-border)] text-xs text-[var(--shush-fg)] whitespace-pre-wrap break-words max-h-24 overflow-y-auto">
-                      {pendingExternalShare}
-                    </div>
-
-                    {vaultData.contacts.length === 0 ? (
-                      <div className="py-4 text-center space-y-2">
-                        <p className="text-xs text-[var(--shush-muted)]">
-                          Add a contact first to forward shared items.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPendingExternalShare('');
-                            setAddContactOpen(true);
-                          }}
-                          className="h-9 px-4 rounded-xl shush-brand-gradient text-[var(--shush-accent-fg)] text-xs font-semibold"
-                        >
-                          Add Contact
-                        </button>
+                    {pendingExternalMediaShare ? (
+                      <div className="p-3 rounded-2xl bg-[var(--shush-bg)] border border-[var(--shush-border)] flex items-center gap-3">
+                        {pendingExternalMediaShare.mimeType.startsWith('image/') && (
+                          <img
+                            src={pendingExternalMediaShare.dataUrl}
+                            alt={pendingExternalMediaShare.fileName}
+                            className="w-12 h-12 rounded-xl object-cover shrink-0"
+                          />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold truncate">
+                            {pendingExternalMediaShare.fileName}
+                          </div>
+                          <div className="text-[11px] text-[var(--shush-muted)]">
+                            {pendingExternalMediaShare.mimeType}
+                          </div>
+                        </div>
                       </div>
                     ) : (
-                      <div className="max-h-56 overflow-y-auto space-y-1.5">
-                        {vaultData.contacts.map((c) => (
-                          <button
-                            key={c.id}
-                            type="button"
-                            onClick={() => {
-                              handleSendText(c.id, pendingExternalShare);
-                              setPendingExternalShare('');
-                              setActiveTab('chats');
-                              setOpenChatId(c.id);
-                              notify(`Shared with ${getContactDisplayName(c)}.`);
-                            }}
-                            className="w-full flex items-center gap-3 p-2.5 rounded-2xl bg-[var(--shush-bg)] hover:bg-[var(--shush-elevated)] border border-[var(--shush-border)] text-left transition-colors"
-                          >
-                            <Avatar
-                              name={getContactDisplayName(c)}
-                              initials={c.initials}
-                              accentTone={c.accentTone}
-                              avatarUrl={c.avatarUrl}
-                              size="sm"
-                            />
-                            <div className="flex-1 min-w-0">
-                              <div className="text-sm font-medium text-[var(--shush-fg)] truncate">
-                                {getContactDisplayName(c)}
-                              </div>
-                              <div className="text-[11px] font-mono text-[var(--shush-muted)] truncate">
-                                {c.handle}
-                              </div>
-                            </div>
-                            <Send className="w-4 h-4 text-[var(--shush-accent)] shrink-0" />
-                          </button>
-                        ))}
+                      <div className="p-3 rounded-2xl bg-[var(--shush-bg)] border border-[var(--shush-border)] text-xs text-[var(--shush-fg)] whitespace-pre-wrap break-words max-h-24 overflow-y-auto">
+                        {pendingExternalShare}
                       </div>
                     )}
+
+                    <div className="max-h-60 overflow-y-auto space-y-1.5">
+                      {/* Saved Messages target */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (pendingExternalMediaShare) {
+                            void handleSendFile(SAVED_MESSAGES_CONTACT_ID, {
+                              fileName: pendingExternalMediaShare.fileName,
+                              fileSizeBytes:
+                                pendingExternalMediaShare.sizeBytes ||
+                                pendingExternalMediaShare.dataUrl.length,
+                              mimeType: pendingExternalMediaShare.mimeType,
+                              dataUrl: pendingExternalMediaShare.dataUrl,
+                            });
+                            setPendingExternalMediaShare(null);
+                          } else if (pendingExternalShare) {
+                            handleSendText(SAVED_MESSAGES_CONTACT_ID, pendingExternalShare);
+                            setPendingExternalShare('');
+                          }
+                          setActiveTab('chats');
+                          setOpenChatId(SAVED_MESSAGES_CONTACT_ID);
+                          notify('Saved to Saved Messages.');
+                        }}
+                        className="w-full flex items-center gap-3 p-2.5 rounded-2xl bg-[var(--shush-accent-soft)]/50 border border-[var(--shush-accent)]/30 text-left transition-colors"
+                      >
+                        <div className="w-9 h-9 rounded-full shush-brand-gradient text-[var(--shush-accent-fg)] flex items-center justify-center shrink-0">
+                          <Bookmark className="w-4 h-4" />
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="text-sm font-semibold text-[var(--shush-fg)] truncate">
+                            Saved Messages
+                          </div>
+                          <div className="text-[11px] text-[var(--shush-muted)] truncate">
+                            Private notes on this device
+                          </div>
+                        </div>
+                        <Send className="w-4 h-4 text-[var(--shush-accent)] shrink-0" />
+                      </button>
+
+                      {vaultData.contacts.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => {
+                            if (pendingExternalMediaShare) {
+                              void handleSendFile(c.id, {
+                                fileName: pendingExternalMediaShare.fileName,
+                                fileSizeBytes:
+                                  pendingExternalMediaShare.sizeBytes ||
+                                  pendingExternalMediaShare.dataUrl.length,
+                                mimeType: pendingExternalMediaShare.mimeType,
+                                dataUrl: pendingExternalMediaShare.dataUrl,
+                              });
+                              setPendingExternalMediaShare(null);
+                            } else if (pendingExternalShare) {
+                              handleSendText(c.id, pendingExternalShare);
+                              setPendingExternalShare('');
+                            }
+                            setActiveTab('chats');
+                            setOpenChatId(c.id);
+                            notify(`Shared with ${getContactDisplayName(c)}.`);
+                          }}
+                          className="w-full flex items-center gap-3 p-2.5 rounded-2xl bg-[var(--shush-bg)] hover:bg-[var(--shush-elevated)] border border-[var(--shush-border)] text-left transition-colors"
+                        >
+                          <Avatar
+                            name={getContactDisplayName(c)}
+                            initials={c.initials}
+                            accentTone={c.accentTone}
+                            avatarUrl={c.avatarUrl}
+                            size="sm"
+                          />
+                          <div className="flex-1 min-w-0">
+                            <div className="text-sm font-medium text-[var(--shush-fg)] truncate">
+                              {getContactDisplayName(c)}
+                            </div>
+                            <div className="text-[11px] font-mono text-[var(--shush-muted)] truncate">
+                              {c.handle}
+                            </div>
+                          </div>
+                          <Send className="w-4 h-4 text-[var(--shush-accent)] shrink-0" />
+                        </button>
+                      ))}
+                    </div>
                   </motion.div>
                 </motion.div>
               )}
@@ -3796,8 +6153,66 @@ export default function App() {
                     setPendingInviteFromUrl('');
                   }}
                   onAddContactByHandle={handleAddContactByHandle}
+                  onRotateInviteCode={handleRotateInviteCode}
                   onSecureCopy={handleSecureCopy}
                   onShareInvite={handleShareInvite}
+                />
+              )}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {starredHubOpen && vaultData && !isLocked && (
+                <GlobalStarredModal
+                  contacts={vaultData.contacts}
+                  messages={vaultData.messages}
+                  onOpenChat={(cid, mid) => {
+                    setStarredHubOpen(false);
+                    handleSelectChat(cid, mid);
+                  }}
+                  onUnstarMessage={handleToggleStarMessage}
+                  onClose={() => setStarredHubOpen(false)}
+                />
+              )}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {contactsDirectoryOpen && vaultData && !isLocked && (
+                <ContactsDirectoryModal
+                  contacts={vaultData.contacts}
+                  onOpenChat={(cid) => {
+                    setContactsDirectoryOpen(false);
+                    handleSelectChat(cid);
+                  }}
+                  onStartCall={(cid, mode) => {
+                    setContactsDirectoryOpen(false);
+                    void handleStartCall(cid, mode);
+                  }}
+                  onAddContact={() => {
+                    setContactsDirectoryOpen(false);
+                    setAddContactOpen(true);
+                  }}
+                  onPinShortcut={handlePinHomeScreenShortcut}
+                  onClose={() => setContactsDirectoryOpen(false)}
+                />
+              )}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {storageManagerOpen && vaultData && !isLocked && (
+                <StorageManagerModal
+                  contacts={vaultData.contacts}
+                  messages={vaultData.messages}
+                  mediaRetentionDays={vaultData.settings.mediaRetentionDays || 0}
+                  dataUsage={vaultData.dataUsage}
+                  onUpdateRetentionDays={handleUpdateRetentionDays}
+                  onClearChatMedia={handleClearChatMedia}
+                  onClearAllCachedMedia={handleClearAllCachedMedia}
+                  onResetDataUsage={handleResetDataUsage}
+                  onOpenChat={(cid) => {
+                    setStorageManagerOpen(false);
+                    handleSelectChat(cid);
+                  }}
+                  onClose={() => setStorageManagerOpen(false)}
                 />
               )}
             </AnimatePresence>
@@ -3815,6 +6230,7 @@ export default function App() {
                   onToggleVideo={() => void callEngine.toggleVideo()}
                   onFlipCamera={() => void callEngine.flipCamera()}
                   onTogglePiP={() => callEngine.togglePiP()}
+                  onChangeQualityPreset={(preset) => callEngine.setQualityPreset(preset)}
                   onAcceptIncoming={
                     activeCall.direction === 'incoming' && activeCall.state === 'ringing'
                       ? () => void handleAcceptIncomingCall({ withVideo: activeCall.mode === 'video' })
@@ -3842,6 +6258,7 @@ export default function App() {
             <AnimatePresence>
               {isLocked && (
                 <VaultLockScreen
+                  lockMode={vaultEnvelope.lockMode || 'pin'}
                   fingerprintEnabled={Boolean(vaultEnvelope.fingerprintEnabled)}
                   biometricPreference={vaultEnvelope.biometricPreference || 'auto'}
                   canFingerprintQuickUnlock={Boolean(

@@ -170,3 +170,7 @@ export const ShushPaletteIcon: React.FC<ShushIconProps> = ({ className = 'w-5 h-
     <circle cx="15.4" cy="9.4" r="1.15" fill="currentColor" />
   </svg>
 );
+
+export const ShushPhoneIcon = ShushCallsIcon;
+export const ShushVoiceIcon = ShushMicIcon;
+

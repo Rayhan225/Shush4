@@ -1,13 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { Delete, RotateCcw } from 'lucide-react';
-import type { BiometricPreference } from '../types/shush';
-import type { DeviceSecurityCapabilities } from '../crypto/vault';
+import { Delete, Eye, EyeOff, Lock, RotateCcw, ShieldAlert } from 'lucide-react';
+import type { BiometricPreference, LockMode } from '../types/shush';
+import {
+  getVaultLockoutState,
+  recordFailedUnlockAttempt,
+  type DeviceSecurityCapabilities,
+} from '../crypto/vault';
 import { hapticTick } from '../transport/transportClient';
 import { ShushMark } from './ShushMark';
 import { ShushFaceIdIcon, ShushFingerprintIcon } from './ShushIcons';
 
 interface VaultLockScreenProps {
+  lockMode?: LockMode;
   fingerprintEnabled: boolean;
   biometricPreference: BiometricPreference;
   canFingerprintQuickUnlock: boolean;
@@ -18,6 +23,7 @@ interface VaultLockScreenProps {
 }
 
 export const VaultLockScreen: React.FC<VaultLockScreenProps> = ({
+  lockMode = 'pin',
   fingerprintEnabled,
   biometricPreference,
   canFingerprintQuickUnlock,
@@ -30,11 +36,16 @@ export const VaultLockScreen: React.FC<VaultLockScreenProps> = ({
     fingerprintEnabled && biometricPreference !== 'pin-only' && canFingerprintQuickUnlock;
 
   const [pin, setPin] = useState('');
+  const [passphrase, setPassphrase] = useState('');
+  const [showPass, setShowPass] = useState(false);
   const [error, setError] = useState('');
   const [unlocking, setUnlocking] = useState(false);
   const [bioActive, setBioActive] = useState(false);
   const [shake, setShake] = useState(false);
   const [confirmWipe, setConfirmWipe] = useState(false);
+
+  // Persistent Progressive Lockout Cooldown & Auto-Wipe warning state
+  const [lockoutState, setLockoutState] = useState(() => getVaultLockoutState());
   const autoPromptedRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -44,6 +55,17 @@ export const VaultLockScreen: React.FC<VaultLockScreenProps> = ({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (lockoutState.lockoutRemainingSec <= 0) return;
+    const id = setInterval(() => {
+      const next = getVaultLockoutState();
+      setLockoutState(next);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [lockoutState.lockoutRemainingSec]);
+
+  const isLockedOut = lockoutState.lockoutRemainingSec > 0;
 
   const isFacePreferred =
     biometricPreference === 'face' ||
@@ -66,43 +88,94 @@ export const VaultLockScreen: React.FC<VaultLockScreenProps> = ({
             ? 'Device Lock'
             : 'Biometrics';
 
-  const attemptPin = async (candidate: string) => {
-    setUnlocking(true);
-    setError('');
-    try {
-      await onUnlockWithPin(candidate);
-      if (mountedRef.current) setPin('');
-    } catch {
-      hapticTick([30, 50, 30]);
-      if (mountedRef.current) {
+  const attemptSecret = useCallback(
+    async (candidate: string) => {
+      if (isLockedOut || unlocking) return;
+      setUnlocking(true);
+      setError('');
+      try {
+        await onUnlockWithPin(candidate);
+        if (mountedRef.current) {
+          setPin('');
+          setPassphrase('');
+          setLockoutState(getVaultLockoutState());
+        }
+      } catch {
+        hapticTick([30, 50, 30]);
+        const failInfo = await recordFailedUnlockAttempt();
+        if (!mountedRef.current) return;
+        if (failInfo.wiped) {
+          onResetVault();
+          return;
+        }
+        setLockoutState({
+          failedAttempts: failInfo.failedAttempts,
+          maxFailedAttempts: failInfo.maxFailedAttempts,
+          lockoutRemainingSec: failInfo.lockoutRemainingSec,
+        });
         setShake(true);
-        setError('Wrong PIN. Try again.');
+        const remainingBeforeWipe =
+          failInfo.maxFailedAttempts > 0
+            ? Math.max(0, failInfo.maxFailedAttempts - failInfo.failedAttempts)
+            : null;
+        if (failInfo.lockoutRemainingSec > 0) {
+          setError(`Too many attempts. Try again in ${failInfo.lockoutRemainingSec}s.`);
+        } else if (remainingBeforeWipe !== null && remainingBeforeWipe <= 3) {
+          setError(
+            `Wrong ${lockMode === 'passphrase' ? 'passphrase' : 'PIN'}. ${remainingBeforeWipe} attempt${
+              remainingBeforeWipe === 1 ? '' : 's'
+            } before auto-wipe.`
+          );
+        } else {
+          setError(lockMode === 'passphrase' ? 'Wrong passphrase. Try again.' : 'Wrong PIN. Try again.');
+        }
         setTimeout(() => {
           if (mountedRef.current) {
             setShake(false);
             setPin('');
           }
         }, 380);
+      } finally {
+        if (mountedRef.current) setUnlocking(false);
       }
-    } finally {
-      if (mountedRef.current) setUnlocking(false);
-    }
-  };
+    },
+    [isLockedOut, unlocking, onUnlockWithPin, onResetVault, lockMode]
+  );
 
-  const handleDigit = (d: string) => {
-    if (unlocking || pin.length >= 6) return;
-    hapticTick(8);
-    const next = pin + d;
-    setPin(next);
-    setError('');
-    if (next.length === 6) {
-      void attemptPin(next);
-    }
-  };
+  const handleDigit = useCallback(
+    (d: string) => {
+      if (unlocking || isLockedOut || pin.length >= 6) return;
+      hapticTick(8);
+      const next = pin + d;
+      setPin(next);
+      setError('');
+      if (next.length === 6) {
+        void attemptSecret(next);
+      }
+    },
+    [unlocking, isLockedOut, pin, attemptSecret]
+  );
+
+  // Physical keyboard support for PIN mode
+  useEffect(() => {
+    if (lockMode !== 'pin') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isLockedOut || unlocking) return;
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        handleDigit(e.key);
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        setPin((p) => p.slice(0, -1));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lockMode, isLockedOut, unlocking, handleDigit]);
 
   const triggerBiometricPrompt = useCallback(
     async (withHaptic: boolean) => {
-      if (unlocking || bioActive || !canUseBiometrics) return;
+      if (unlocking || bioActive || !canUseBiometrics || isLockedOut) return;
       if (withHaptic) hapticTick(12);
       setBioActive(true);
       setError('');
@@ -111,22 +184,30 @@ export const VaultLockScreen: React.FC<VaultLockScreenProps> = ({
         if (!mountedRef.current) return;
         if (!res.ok && !res.userCanceled) {
           hapticTick([22, 40, 22]);
-          setError(res.error || 'Use your 6-digit PIN to unlock.');
+          setError(
+            res.error ||
+              (lockMode === 'passphrase'
+                ? 'Use your passphrase to unlock.'
+                : 'Use your 6-digit PIN to unlock.')
+          );
         }
       } catch {
         if (mountedRef.current) {
-          setError('Use your 6-digit PIN to unlock.');
+          setError(
+            lockMode === 'passphrase'
+              ? 'Use your passphrase to unlock.'
+              : 'Use your 6-digit PIN to unlock.'
+          );
         }
       } finally {
         if (mountedRef.current) setBioActive(false);
       }
     },
-    [unlocking, bioActive, canUseBiometrics, onFingerprintUnlock]
+    [unlocking, bioActive, canUseBiometrics, isLockedOut, onFingerprintUnlock, lockMode]
   );
 
-  // Immediately and automatically invoke Android BiometricPrompt / Face ID on mount or app resume
   useEffect(() => {
-    if (!canUseBiometrics) return;
+    if (!canUseBiometrics || isLockedOut) return;
     if (!autoPromptedRef.current) {
       autoPromptedRef.current = true;
       const timer = setTimeout(() => {
@@ -134,10 +215,10 @@ export const VaultLockScreen: React.FC<VaultLockScreenProps> = ({
       }, 90);
       return () => clearTimeout(timer);
     }
-  }, [canUseBiometrics, triggerBiometricPrompt]);
+  }, [canUseBiometrics, isLockedOut, triggerBiometricPrompt]);
 
   useEffect(() => {
-    if (!canUseBiometrics) return;
+    if (!canUseBiometrics || isLockedOut) return;
     const onVis = () => {
       if (document.visibilityState === 'visible' && !bioActive && !unlocking) {
         void triggerBiometricPrompt(false);
@@ -145,7 +226,13 @@ export const VaultLockScreen: React.FC<VaultLockScreenProps> = ({
     };
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
-  }, [canUseBiometrics, bioActive, unlocking, triggerBiometricPrompt]);
+  }, [canUseBiometrics, isLockedOut, bioActive, unlocking, triggerBiometricPrompt]);
+
+  const formatCountdown = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return m > 0 ? `${m}:${String(s).padStart(2, '0')}` : `${s}s`;
+  };
 
   return (
     <motion.div
@@ -162,96 +249,188 @@ export const VaultLockScreen: React.FC<VaultLockScreenProps> = ({
         </div>
         <h1 className="text-xl font-display font-bold tracking-tight">Shush</h1>
         <p className="text-xs text-[var(--shush-muted)] mt-1">
-          {bioActive
-            ? `Verifying ${biometricNoun.toLowerCase()}…`
-            : canUseBiometrics
-              ? `Enter PIN or tap ${biometricNoun.toLowerCase()}`
-              : 'Enter your 6-digit PIN'}
+          {isLockedOut
+            ? `Locked temporarily · retry in ${formatCountdown(lockoutState.lockoutRemainingSec)}`
+            : bioActive
+              ? `Verifying ${biometricNoun.toLowerCase()}…`
+              : lockMode === 'passphrase'
+                ? canUseBiometrics
+                  ? `Enter passphrase or tap ${biometricNoun.toLowerCase()}`
+                  : 'Enter your passphrase'
+                : canUseBiometrics
+                  ? `Enter PIN or tap ${biometricNoun.toLowerCase()}`
+                  : 'Enter your 6-digit PIN'}
         </p>
       </div>
 
-      {/* Direct PIN Pad (with instant Biometric trigger in bottom-left slot) */}
+      {/* Cooldown Banner */}
+      {isLockedOut && (
+        <div className="mx-auto max-w-[300px] w-full px-4 py-3 rounded-2xl bg-red-500/12 border border-red-500/30 flex items-center gap-3 text-left">
+          <ShieldAlert className="w-5 h-5 text-red-400 shrink-0" />
+          <div className="text-xs">
+            <div className="font-semibold text-red-300">Unlock paused</div>
+            <div className="text-[var(--shush-muted)] mt-0.5 tabular-nums">
+              Wait {formatCountdown(lockoutState.lockoutRemainingSec)} before trying again.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Unlock Input Body */}
       <div className="flex-1 flex flex-col justify-center">
-        {/* PIN Dots */}
-        <motion.div
-          animate={shake ? { x: [-8, 8, -6, 6, 0] } : { x: 0 }}
-          transition={{ duration: 0.3 }}
-          className="flex items-center justify-center gap-4 mb-3"
-        >
-          {[0, 1, 2, 3, 4, 5].map((idx) => (
-            <div
-              key={idx}
-              className={`w-3.5 h-3.5 rounded-full transition-all duration-150 ${
-                idx < pin.length
-                  ? error
-                    ? 'bg-red-500'
-                    : 'bg-[var(--shush-accent)] scale-110'
-                  : 'bg-[var(--shush-border)]'
-              }`}
-            />
-          ))}
-        </motion.div>
-
-        <div className="h-5 text-center mb-5">
-          {error ? (
-            <p className="text-xs font-medium text-red-400">{error}</p>
-          ) : unlocking || bioActive ? (
-            <p className="text-xs font-medium text-[var(--shush-accent)]">Unlocking…</p>
-          ) : null}
-        </div>
-
-        {/* Keypad */}
-        <div className="w-full max-w-[276px] mx-auto grid grid-cols-3 gap-3">
-          {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((n) => (
-            <button
-              key={n}
-              type="button"
-              onClick={() => handleDigit(n)}
-              className="h-14 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)] text-xl font-display font-semibold tabular-nums active:scale-95 active:bg-[var(--shush-accent-soft)] transition-all"
-            >
-              {n}
-            </button>
-          ))}
-
-          {canUseBiometrics ? (
-            <button
-              type="button"
-              onClick={() => void triggerBiometricPrompt(true)}
-              disabled={bioActive || unlocking}
-              aria-label={`Unlock with ${biometricNoun}`}
-              className="h-14 rounded-2xl bg-[var(--shush-accent-soft)] text-[var(--shush-accent)] border border-[var(--shush-accent)]/35 flex items-center justify-center active:scale-95 transition-all disabled:opacity-60"
-            >
-              {isFacePreferred ? (
-                <ShushFaceIdIcon className="w-6 h-6" />
-              ) : (
-                <ShushFingerprintIcon className="w-6 h-6" />
-              )}
-            </button>
-          ) : (
-            <div />
-          )}
-
-          <button
-            type="button"
-            onClick={() => handleDigit('0')}
-            className="h-14 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)] text-xl font-display font-semibold tabular-nums active:scale-95 active:bg-[var(--shush-accent-soft)] transition-all"
-          >
-            0
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (unlocking || pin.length === 0) return;
-              hapticTick(6);
-              setPin((p) => p.slice(0, -1));
+        {lockMode === 'passphrase' ? (
+          <motion.form
+            animate={shake ? { x: [-8, 8, -6, 6, 0] } : { x: 0 }}
+            transition={{ duration: 0.3 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (passphrase.trim()) void attemptSecret(passphrase.trim());
             }}
-            aria-label="Backspace"
-            className="h-14 rounded-2xl flex items-center justify-center text-[var(--shush-muted)] active:scale-95 transition-all"
+            className="w-full max-w-[300px] mx-auto space-y-3"
           >
-            <Delete className="w-6 h-6" />
-          </button>
-        </div>
+            <div className="relative">
+              <input
+                type={showPass ? 'text' : 'password'}
+                value={passphrase}
+                disabled={isLockedOut || unlocking}
+                onChange={(e) => {
+                  setPassphrase(e.target.value);
+                  setError('');
+                }}
+                autoFocus
+                placeholder="Enter vault passphrase"
+                className="w-full h-12 pl-4 pr-12 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)] text-sm focus:outline-none focus:border-[var(--shush-accent)] disabled:opacity-50"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPass((v) => !v)}
+                aria-label={showPass ? 'Hide passphrase' : 'Show passphrase'}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-xl flex items-center justify-center text-[var(--shush-muted)]"
+              >
+                {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+
+            <div className="min-h-[20px] text-center">
+              {error ? (
+                <p className="text-xs font-medium text-red-400">{error}</p>
+              ) : unlocking || bioActive ? (
+                <p className="text-xs font-medium text-[var(--shush-accent)]">Unlocking…</p>
+              ) : null}
+            </div>
+
+            <button
+              type="submit"
+              disabled={isLockedOut || unlocking || !passphrase.trim()}
+              className="w-full h-12 rounded-2xl shush-brand-gradient text-[var(--shush-accent-fg)] font-display font-semibold text-sm flex items-center justify-center gap-2 disabled:opacity-50 active:scale-[0.98] transition-all"
+            >
+              <Lock className="w-4 h-4" />
+              <span>Unlock Shush</span>
+            </button>
+
+            {canUseBiometrics && (
+              <button
+                type="button"
+                disabled={isLockedOut || bioActive || unlocking}
+                onClick={() => void triggerBiometricPrompt(true)}
+                className="w-full h-12 rounded-2xl bg-[var(--shush-accent-soft)] text-[var(--shush-accent)] border border-[var(--shush-accent)]/35 font-medium text-sm flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {isFacePreferred ? (
+                  <ShushFaceIdIcon className="w-5 h-5" />
+                ) : (
+                  <ShushFingerprintIcon className="w-5 h-5" />
+                )}
+                <span>Use {biometricNoun}</span>
+              </button>
+            )}
+          </motion.form>
+        ) : (
+          <>
+            {/* PIN Dots */}
+            <motion.div
+              animate={shake ? { x: [-8, 8, -6, 6, 0] } : { x: 0 }}
+              transition={{ duration: 0.3 }}
+              className="flex items-center justify-center gap-4 mb-3"
+            >
+              {[0, 1, 2, 3, 4, 5].map((idx) => (
+                <div
+                  key={idx}
+                  className={`w-3.5 h-3.5 rounded-full transition-all duration-150 ${
+                    idx < pin.length
+                      ? error
+                        ? 'bg-red-500'
+                        : 'bg-[var(--shush-accent)] scale-110'
+                      : 'bg-[var(--shush-border)]'
+                  }`}
+                />
+              ))}
+            </motion.div>
+
+            <div className="min-h-[20px] text-center mb-5 px-2">
+              {error ? (
+                <p className="text-xs font-medium text-red-400">{error}</p>
+              ) : unlocking || bioActive ? (
+                <p className="text-xs font-medium text-[var(--shush-accent)]">Unlocking…</p>
+              ) : null}
+            </div>
+
+            {/* Keypad */}
+            <div className="w-full max-w-[276px] mx-auto grid grid-cols-3 gap-3">
+              {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  disabled={isLockedOut || unlocking}
+                  onClick={() => handleDigit(n)}
+                  className="h-14 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)] text-xl font-display font-semibold tabular-nums active:scale-95 active:bg-[var(--shush-accent-soft)] transition-all disabled:opacity-40"
+                >
+                  {n}
+                </button>
+              ))}
+
+              {canUseBiometrics ? (
+                <button
+                  type="button"
+                  onClick={() => void triggerBiometricPrompt(true)}
+                  disabled={bioActive || unlocking || isLockedOut}
+                  aria-label={`Unlock with ${biometricNoun}`}
+                  className="h-14 rounded-2xl bg-[var(--shush-accent-soft)] text-[var(--shush-accent)] border border-[var(--shush-accent)]/35 flex items-center justify-center active:scale-95 transition-all disabled:opacity-50"
+                >
+                  {isFacePreferred ? (
+                    <ShushFaceIdIcon className="w-6 h-6" />
+                  ) : (
+                    <ShushFingerprintIcon className="w-6 h-6" />
+                  )}
+                </button>
+              ) : (
+                <div />
+              )}
+
+              <button
+                type="button"
+                disabled={isLockedOut || unlocking}
+                onClick={() => handleDigit('0')}
+                className="h-14 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)] text-xl font-display font-semibold tabular-nums active:scale-95 active:bg-[var(--shush-accent-soft)] transition-all disabled:opacity-40"
+              >
+                0
+              </button>
+
+              <button
+                type="button"
+                disabled={isLockedOut || unlocking}
+                onClick={() => {
+                  if (unlocking || pin.length === 0) return;
+                  hapticTick(6);
+                  setPin((p) => p.slice(0, -1));
+                }}
+                aria-label="Backspace"
+                className="h-14 rounded-2xl flex items-center justify-center text-[var(--shush-muted)] active:scale-95 transition-all disabled:opacity-40"
+              >
+                <Delete className="w-6 h-6" />
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
       {/* Subtle Reset Option */}
@@ -263,7 +442,7 @@ export const VaultLockScreen: React.FC<VaultLockScreenProps> = ({
             className="min-h-[44px] px-3 text-xs text-[var(--shush-muted)] hover:text-red-400 transition-colors inline-flex items-center gap-1.5"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            Forgot PIN? Reset app
+            Forgot {lockMode === 'passphrase' ? 'passphrase' : 'PIN'}? Reset app
           </button>
         ) : (
           <div className="flex items-center justify-center gap-3">

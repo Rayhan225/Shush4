@@ -490,7 +490,19 @@ export class MqttMeshRelay {
   }
 
   /**
-   * Fetches an encrypted media chunk from the MQTT mesh and clears the retained slot once received.
+   * Explicitly erases a retained encrypted media chunk from the public MQTT broker (empty retained payload).
+   */
+  public clearBlobChunk(blobId: string, index: number): void {
+    if (!this.isConnected() || !this.ws || !blobId) return;
+    try {
+      this.ws.send(buildPublishPacket(topicBlobChunk(blobId, index), '', true));
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  /**
+   * Fetches an encrypted media chunk from the MQTT mesh and immediately erases the retained slot once received.
    */
   public fetchBlobChunk(
     blobId: string,
@@ -521,6 +533,10 @@ export class MqttMeshRelay {
           if (this.isConnected() && this.ws) {
             this.ws.send(buildUnsubscribePacket(this.nextPacketId(), [blobTopic]));
             this.subscribedTopics.delete(blobTopic);
+            // Zero-leak hygiene: erase retained encrypted chunk from public broker immediately after fetch
+            if (data) {
+              this.clearBlobChunk(blobId, index);
+            }
           }
         } catch {
           // Ignore

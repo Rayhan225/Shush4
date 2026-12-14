@@ -1,6 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
+  Delete,
   Download,
   Film,
   Globe,
@@ -126,6 +129,7 @@ interface ExpressionTrayProps {
   customStickers: CustomSticker[];
   installedPacks: StickerPack[];
   onPickEmoji: (emoji: string) => void;
+  onBackspace?: () => void;
   onSendSticker: (dataUrl: string, label?: string) => void;
   onDeleteCustomSticker: (id: string) => void;
   onShareCustomPack: () => void;
@@ -165,6 +169,7 @@ export const ExpressionTray: React.FC<ExpressionTrayProps> = ({
   customStickers,
   installedPacks,
   onPickEmoji,
+  onBackspace,
   onSendSticker,
   onDeleteCustomSticker,
   onShareCustomPack,
@@ -177,6 +182,107 @@ export const ExpressionTray: React.FC<ExpressionTrayProps> = ({
   const [tab, setTab] = useState<'emoji' | 'stickers' | 'gifs'>('emoji');
   const [emojiSearch, setEmojiSearch] = useState('');
   const [activeEmojiCat, setActiveEmojiCat] = useState(EMOJI_CATEGORIES[0].id);
+
+  // Draggable Android sheet height (persisted cleanly for session)
+  const DEFAULT_TRAY_H = 336;
+  const getMaxTrayH = () =>
+    typeof window !== 'undefined' ? Math.max(420, Math.round(window.innerHeight * 0.72)) : 540;
+  const [trayHeight, setTrayHeight] = useState<number>(() => {
+    try {
+      const saved = Number(sessionStorage.getItem('shush_expression_tray_h'));
+      if (Number.isFinite(saved) && saved >= 250 && saved <= 680) return saved;
+    } catch {
+      // Ignore
+    }
+    return DEFAULT_TRAY_H;
+  });
+  const [isDraggingHeight, setIsDraggingHeight] = useState(false);
+  const dragStartYRef = useRef<number | null>(null);
+  const dragStartHRef = useRef<number>(DEFAULT_TRAY_H);
+  const dragMovedRef = useRef(false);
+
+  // Hold-to-repeat Backspace timer
+  const backspaceTimerRef = useRef<number | null>(null);
+  const backspaceIntervalRef = useRef<number | null>(null);
+
+  const stopBackspaceRepeat = () => {
+    if (backspaceTimerRef.current !== null) {
+      window.clearTimeout(backspaceTimerRef.current);
+      backspaceTimerRef.current = null;
+    }
+    if (backspaceIntervalRef.current !== null) {
+      window.clearInterval(backspaceIntervalRef.current);
+      backspaceIntervalRef.current = null;
+    }
+  };
+
+  useEffect(() => () => stopBackspaceRepeat(), []);
+
+  const triggerBackspaceDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    if (!onBackspace) return;
+    hapticTick(8);
+    onBackspace();
+    stopBackspaceRepeat();
+    backspaceTimerRef.current = window.setTimeout(() => {
+      backspaceIntervalRef.current = window.setInterval(() => {
+        hapticTick(4);
+        onBackspace();
+      }, 85);
+    }, 340);
+  };
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragStartYRef.current = e.clientY;
+    dragStartHRef.current = trayHeight;
+    dragMovedRef.current = false;
+    setIsDraggingHeight(true);
+  };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragStartYRef.current === null) return;
+    const dy = dragStartYRef.current - e.clientY; // positive when dragging upwards
+    if (Math.abs(dy) > 5) dragMovedRef.current = true;
+    const maxH = getMaxTrayH();
+    const next = Math.max(150, Math.min(maxH, dragStartHRef.current + dy));
+    setTrayHeight(next);
+  };
+
+  const handleResizePointerUp = () => {
+    if (dragStartYRef.current === null) return;
+    dragStartYRef.current = null;
+    setIsDraggingHeight(false);
+    const maxH = getMaxTrayH();
+    if (!dragMovedRef.current) {
+      // Tap on handle toggles compact <-> expanded
+      const isExpanded = trayHeight > DEFAULT_TRAY_H + 80;
+      const target = isExpanded ? DEFAULT_TRAY_H : Math.min(maxH, Math.round(maxH * 0.92));
+      setTrayHeight(target);
+      try {
+        sessionStorage.setItem('shush_expression_tray_h', String(target));
+      } catch {
+        // Ignore
+      }
+      hapticTick(8);
+      return;
+    }
+    // Dragged way down -> dismiss tray naturally
+    if (trayHeight < 210) {
+      hapticTick(8);
+      onClose();
+      return;
+    }
+    const clamped = Math.max(260, Math.min(maxH, Math.round(trayHeight)));
+    setTrayHeight(clamped);
+    try {
+      sessionStorage.setItem('shush_expression_tray_h', String(clamped));
+    } catch {
+      // Ignore
+    }
+  };
+
+  const isExpandedTray = trayHeight > DEFAULT_TRAY_H + 80;
 
   // Stickers sub-view: 'my' | 'online' | 'store' | installedPackId
   const [stickerSection, setStickerSection] = useState<string>('online');
@@ -382,9 +488,30 @@ export const ExpressionTray: React.FC<ExpressionTrayProps> = ({
   const activeInstalledPack = installedPacks.find((p) => p.id === stickerSection);
 
   return (
-    <div className="shrink-0 bg-[var(--shush-surface)] border-t border-[var(--shush-border)] flex flex-col h-[340px] pb-[env(safe-area-inset-bottom)] select-none">
+    <div
+      className={`shrink-0 bg-[var(--shush-surface)] border-t border-[var(--shush-border)] flex flex-col pb-[env(safe-area-inset-bottom)] select-none ${
+        isDraggingHeight ? '' : 'transition-[height] duration-200 ease-out'
+      }`}
+      style={{ height: `${trayHeight}px` }}
+    >
+      {/* Native Android Sheet Drag Handle — drag up/down to resize, drag low to dismiss, tap to toggle */}
+      <div
+        onPointerDown={handleResizePointerDown}
+        onPointerMove={handleResizePointerMove}
+        onPointerUp={handleResizePointerUp}
+        onPointerCancel={handleResizePointerUp}
+        role="slider"
+        aria-label="Drag to resize tray"
+        aria-valuemin={260}
+        aria-valuemax={getMaxTrayH()}
+        aria-valuenow={Math.round(trayHeight)}
+        className="shrink-0 h-6 flex items-center justify-center touch-none cursor-ns-resize active:bg-white/[0.03]"
+      >
+        <div className="w-10 h-1 rounded-full bg-[var(--shush-muted)]/45" />
+      </div>
+
       {/* Top Tabs Bar */}
-      <div className="px-3 py-2 flex items-center justify-between gap-2 border-b border-[var(--shush-border)]">
+      <div className="px-3 pb-2 flex items-center justify-between gap-2 border-b border-[var(--shush-border)]">
         <div className="flex items-center gap-1.5">
           <button
             type="button"
@@ -423,14 +550,39 @@ export const ExpressionTray: React.FC<ExpressionTrayProps> = ({
             GIFs
           </button>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close tray"
-          className="w-9 h-9 rounded-full text-[var(--shush-muted)] hover:bg-[var(--shush-elevated)] flex items-center justify-center shrink-0"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              hapticTick(8);
+              const maxH = getMaxTrayH();
+              const next = isExpandedTray ? DEFAULT_TRAY_H : Math.min(maxH, Math.round(maxH * 0.92));
+              setTrayHeight(next);
+              try {
+                sessionStorage.setItem('shush_expression_tray_h', String(next));
+              } catch {
+                // Ignore
+              }
+            }}
+            aria-label={isExpandedTray ? 'Collapse tray' : 'Expand tray'}
+            title={isExpandedTray ? 'Usual size' : 'Expand'}
+            className="w-9 h-9 rounded-full text-[var(--shush-muted)] hover:bg-[var(--shush-elevated)] flex items-center justify-center shrink-0 active:scale-95 transition-transform"
+          >
+            {isExpandedTray ? (
+              <ChevronDown className="w-4 h-4" />
+            ) : (
+              <ChevronUp className="w-4 h-4" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close tray"
+            className="w-9 h-9 rounded-full text-[var(--shush-muted)] hover:bg-[var(--shush-elevated)] flex items-center justify-center shrink-0 active:scale-95 transition-transform"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* EMOJIS TAB (100% offline) */}
@@ -499,23 +651,43 @@ export const ExpressionTray: React.FC<ExpressionTrayProps> = ({
             </div>
           </div>
 
-          {!emojiSearch.trim() && (
-            <div className="px-2 py-1.5 border-t border-[var(--shush-border)] flex items-center justify-around">
-              {EMOJI_CATEGORIES.map((cat) => (
-                <button
-                  type="button"
-                  key={cat.id}
-                  onClick={() => setActiveEmojiCat(cat.id)}
-                  title={cat.label}
-                  className={`w-9 h-9 rounded-xl text-[18px] flex items-center justify-center transition-colors ${
-                    activeEmojiCat === cat.id ? 'bg-[var(--shush-accent-soft)]' : 'opacity-65'
-                  }`}
-                >
-                  {cat.icon}
-                </button>
-              ))}
+          <div className="px-2 py-1.5 border-t border-[var(--shush-border)] flex items-center justify-between gap-1 shrink-0">
+            <div className="flex-1 flex items-center justify-around overflow-x-auto no-scrollbar">
+              {!emojiSearch.trim() ? (
+                EMOJI_CATEGORIES.map((cat) => (
+                  <button
+                    type="button"
+                    key={cat.id}
+                    onClick={() => setActiveEmojiCat(cat.id)}
+                    title={cat.label}
+                    className={`w-9 h-9 rounded-xl text-[18px] flex items-center justify-center shrink-0 transition-colors ${
+                      activeEmojiCat === cat.id ? 'bg-[var(--shush-accent-soft)]' : 'opacity-65'
+                    }`}
+                  >
+                    {cat.icon}
+                  </button>
+                ))
+              ) : (
+                <span className="text-[11.5px] text-[var(--shush-muted)] px-2">
+                  Tap an emoji to insert
+                </span>
+              )}
             </div>
-          )}
+            {onBackspace && (
+              <button
+                type="button"
+                onPointerDown={triggerBackspaceDown}
+                onPointerUp={stopBackspaceRepeat}
+                onPointerLeave={stopBackspaceRepeat}
+                onPointerCancel={stopBackspaceRepeat}
+                aria-label="Delete last character or emoji"
+                title="Delete (hold to repeat)"
+                className="w-11 h-10 rounded-xl bg-[var(--shush-elevated)] text-[var(--shush-fg)] flex items-center justify-center shrink-0 active:scale-92 transition-transform touch-none"
+              >
+                <Delete className="w-[18px] h-[18px]" />
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -932,7 +1104,6 @@ export const ExpressionTray: React.FC<ExpressionTrayProps> = ({
                     onClick={() => {
                       hapticTick(10);
                       onSendGif(g.url, g.title);
-                      onClose();
                     }}
                     className="aspect-[4/3] rounded-xl overflow-hidden bg-[var(--shush-elevated)] active:scale-[0.97] transition-transform"
                   >

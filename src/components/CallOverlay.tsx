@@ -13,7 +13,12 @@ import {
   WifiOff,
   RefreshCw,
 } from 'lucide-react';
-import type { ActiveCallSession, CallNetworkQuality, Contact } from '../types/shush';
+import type {
+  ActiveCallSession,
+  CallNetworkQuality,
+  CallQualityPreset,
+  Contact,
+} from '../types/shush';
 import { getContactDisplayName } from '../data/seedData';
 import { Avatar } from './Avatar';
 import { hapticTick } from '../transport/transportClient';
@@ -30,6 +35,7 @@ interface CallOverlayProps {
   onToggleVideo: () => void;
   onFlipCamera?: () => void;
   onTogglePiP: () => void;
+  onChangeQualityPreset?: (preset: CallQualityPreset) => void;
   onAcceptIncoming?: () => void;
   onAcceptIncomingAudioOnly?: () => void;
   onDeclineIncoming?: () => void;
@@ -99,6 +105,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   onToggleVideo,
   onFlipCamera,
   onTogglePiP,
+  onChangeQualityPreset,
   onAcceptIncoming,
   onAcceptIncomingAudioOnly,
   onDeclineIncoming,
@@ -435,6 +442,31 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 <span className="text-[11px] text-amber-300 mt-0.5">
                   Low connection · Keeping voice clear
                 </span>
+              )}
+              {call.state === 'connected' && onChangeQualityPreset && (
+                <div className="mt-2 inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-black/45 backdrop-blur-md border border-white/15">
+                  {(['auto', 'hd', 'saver'] as CallQualityPreset[]).map((preset) => {
+                    const active = (call.qualityPreset || 'auto') === preset;
+                    const label = preset === 'auto' ? 'Auto' : preset === 'hd' ? 'HD' : 'Saver';
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          hapticTick(6);
+                          onChangeQualityPreset(preset);
+                        }}
+                        className={`min-h-[28px] px-2.5 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors ${
+                          active
+                            ? 'bg-white text-[#09121E] font-semibold'
+                            : 'text-white/75 hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
               )}
             </div>
 

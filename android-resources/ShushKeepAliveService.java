@@ -16,8 +16,10 @@ import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.RemoteInput;
 import androidx.core.app.ServiceCompat;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -27,7 +29,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Calendar;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -46,12 +50,18 @@ public class ShushKeepAliveService extends Service {
     public static final String ACTION_STOP = "app.shush.messenger.ACTION_STOP_KEEPALIVE";
     public static final String EXTRA_RENDEZVOUS_ID = "rendezvousId";
 
-    private static final String PREFS_NAME = "shush_keepalive_prefs";
+    public static final String PREFS_NAME = "shush_keepalive_prefs";
+    public static final String PREF_NOTIF_PREFS = "notification_prefs_json";
+    public static final String EXTRA_NOTIF_ACTION = "shush_notif_action";
+    public static final String EXTRA_SENDER_RID = "shush_sender_rid";
+    public static final String KEY_QUICK_REPLY = "shush_quick_reply_key";
     private static final String PREF_RENDEZVOUS_ID = "rendezvous_id";
 
     private static final String CHANNEL_SERVICE = "shush_relay_service_v1";
-    private static final String CHANNEL_ALERTS = "shush_alerts_v1";
+    private static final String CHANNEL_ALERTS = "shush_alerts_v2";
+    private static final String CHANNEL_CALLS = "shush_calls_v2";
     private static final int NOTIF_ID_FOREGROUND = 41001;
+    private static final long MAX_CALL_INVITE_AGE_MS = 45_000L;
 
     private static final String MQTT_HOST = "broker.emqx.io";
     private static final int MQTT_PORT = 8883;
@@ -60,7 +70,7 @@ public class ShushKeepAliveService extends Service {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Set<String> seenPacketIds = Collections.synchronizedSet(new LinkedHashSet<>());
-    private final java.util.Map<String, Integer> unreadBySender = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<String, Integer> unreadBySender = new java.util.concurrent.ConcurrentHashMap<>();
     private Thread workerThread;
     private volatile SSLSocket activeSocket;
     private volatile String activeRendezvousId = "";
@@ -189,12 +199,21 @@ public class ShushKeepAliveService extends Service {
 
         NotificationChannel alertChan = new NotificationChannel(
                 CHANNEL_ALERTS,
-                "Messages & Calls",
+                "Messages",
                 NotificationManager.IMPORTANCE_HIGH
         );
         alertChan.enableVibration(true);
         alertChan.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
         nm.createNotificationChannel(alertChan);
+
+        NotificationChannel callChan = new NotificationChannel(
+                CHANNEL_CALLS,
+                "Incoming Calls",
+                NotificationManager.IMPORTANCE_HIGH
+        );
+        callChan.enableVibration(true);
+        callChan.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+        nm.createNotificationChannel(callChan);
     }
 
     private void saveRendezvousId(String rid) {
@@ -377,28 +396,38 @@ public class ShushKeepAliveService extends Service {
             } else if ("call:missed".equals(type)) {
                 String cid = obj.optString("callId", "");
                 String senderId = obj.optString("senderRendezvousId", "peer");
+                cancelCallNotification(senderId);
                 dedupeKey = "cmiss:" + cid;
-                notifGroupKey = "call:" + senderId;
+                notifGroupKey = "missed:" + senderId;
                 title = obj.optString("senderDisplayName", "Contact");
                 String mode = obj.optString("mode", "voice");
                 body = "Missed " + mode + " call";
             } else if ("signal:receive".equals(type)) {
                 JSONObject sig = obj.optJSONObject("signal");
-                String callEvent = sig != null ? sig.optString("callEvent", "") : "";
-                JSONObject sdp = sig != null ? sig.optJSONObject("sdp") : null;
+                if (sig == null) return;
+                String channelType = sig.optString("channelType", "");
+                // Never treat P2P data-channel prewarm or P2P file transfer signals as phone calls
+                if ("p2p-file".equals(channelType) || "data".equals(channelType) || sig.has("p2pFile")) {
+                    return;
+                }
+                String callEvent = sig.optString("callEvent", "");
                 String fromId = obj.optString("fromRendezvousId", "peer");
-                String callId = sig != null ? sig.optString("callId", "") : "";
+                String callId = sig.optString("callId", "");
 
-                if ("hangup".equals(callEvent) || "decline".equals(callEvent)) {
-                    NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                    if (nm != null) {
-                        int cancelId = ("call:" + fromId).hashCode();
-                        nm.cancel(cancelId == NOTIF_ID_FOREGROUND ? cancelId + 1 : cancelId);
-                    }
+                if ("hangup".equals(callEvent) || "decline".equals(callEvent)
+                        || "accept".equals(callEvent) || "busy".equals(callEvent)) {
+                    cancelCallNotification(fromId);
                     return;
                 }
 
-                if ("invite".equals(callEvent) || (sdp != null && "offer".equals(sdp.optString("type", "")))) {
+                // ONLY trigger incoming call alert on explicit fresh callEvent == "invite"
+                // (never on bare WebRTC SDP offers, ICE restarts, or data channel renegotiations)
+                if ("invite".equals(callEvent)) {
+                    long ts = obj.optLong("timestamp", 0L);
+                    if (ts == 0L) ts = sig.optLong("sentAt", 0L);
+                    if (ts > 0L && (System.currentTimeMillis() - ts) > MAX_CALL_INVITE_AGE_MS) {
+                        return;
+                    }
                     String sigId = !callId.isEmpty()
                             ? callId
                             : obj.optString("signalId", String.valueOf(System.currentTimeMillis()));
@@ -406,7 +435,7 @@ public class ShushKeepAliveService extends Service {
                     notifGroupKey = "call:" + fromId;
                     JSONObject meta = obj.optJSONObject("callMeta");
                     title = meta != null ? meta.optString("callerName", "Incoming call") : "Incoming call";
-                    String mode = sig != null && !sig.optString("mode", "").isEmpty()
+                    String mode = !sig.optString("mode", "").isEmpty()
                             ? sig.optString("mode", "voice")
                             : (meta != null ? meta.optString("mode", "voice") : "voice");
                     body = "Incoming " + mode + " call…";
@@ -425,42 +454,167 @@ public class ShushKeepAliveService extends Service {
                 seenPacketIds.clear();
             }
 
-            postAlertNotification(title, body, notifGroupKey.hashCode(), isCall);
+            String senderRidForActions = obj.optString("senderRendezvousId", "");
+            if (!isCall && shouldSuppressForPrefs(senderRidForActions)) {
+                return;
+            }
+
+            if (!isCall) {
+                String privacy = getNotificationPrivacyMode();
+                if ("hidden".equals(privacy)) {
+                    title = "Shush";
+                    body = "New encrypted message";
+                } else if ("name-only".equals(privacy)) {
+                    body = "New message";
+                }
+            }
+
+            postAlertNotification(title, body, notifGroupKey, isCall, senderRidForActions);
         } catch (Exception ignored) {
             // Ignore malformed packets
         }
     }
 
-    private void postAlertNotification(String title, String body, int notifId, boolean isCall) {
+    private JSONObject readNotificationPrefs() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            String raw = prefs.getString(PREF_NOTIF_PREFS, "");
+            if (raw != null && !raw.isEmpty()) {
+                return new JSONObject(raw);
+            }
+        } catch (Exception ignored) {
+            // Default prefs
+        }
+        return new JSONObject();
+    }
+
+    private String getNotificationPrivacyMode() {
+        JSONObject p = readNotificationPrefs();
+        return p.optString("notificationPrivacy", "full");
+    }
+
+    private boolean shouldSuppressForPrefs(String senderRid) {
+        JSONObject p = readNotificationPrefs();
+        JSONObject qh = p.optJSONObject("quietHours");
+        if (qh != null && qh.optBoolean("enabled", false)) {
+            int start = qh.optInt("startHour", 23);
+            int end = qh.optInt("endHour", 7);
+            int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+            boolean quiet = start < end ? (hour >= start && hour < end) : (hour >= start || hour < end);
+            if (quiet) return true;
+        }
+        if (senderRid != null && !senderRid.isEmpty()) {
+            JSONArray muted = p.optJSONArray("mutedRendezvousIds");
+            if (muted != null) {
+                Set<String> set = new HashSet<>();
+                for (int i = 0; i < muted.length(); i++) {
+                    set.add(muted.optString(i, ""));
+                }
+                if (set.contains(senderRid)) return true;
+            }
+        }
+        return false;
+    }
+
+    private void cancelCallNotification(String fromId) {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        String key = "call:" + fromId;
+        int cancelId = safeNotifId(key);
+        nm.cancel(key, cancelId);
+        nm.cancel(cancelId);
+    }
+
+    private static int safeNotifId(String key) {
+        int id = key.hashCode();
+        if (id == NOTIF_ID_FOREGROUND || id == 0) {
+            id = 42001;
+        }
+        return id;
+    }
+
+    private void postAlertNotification(
+            String title,
+            String body,
+            String notifTag,
+            boolean isCall,
+            String senderRid
+    ) {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
 
+        int safeId = safeNotifId(notifTag);
         Intent launchIntent = new Intent(this, MainActivity.class);
         launchIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent pi = PendingIntent.getActivity(
                 this,
-                notifId,
+                safeId,
                 launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ALERTS)
+        String channelId = isCall ? CHANNEL_CALLS : CHANNEL_ALERTS;
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, channelId)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setSmallIcon(R.drawable.ic_stat_shush)
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(false)
-                .setGroup("shush_messages_group")
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
+                .setGroup(isCall ? "shush_calls_group" : "shush_messages_group")
                 .setPriority(isCall ? NotificationCompat.PRIORITY_MAX : NotificationCompat.PRIORITY_HIGH)
                 .setCategory(isCall ? NotificationCompat.CATEGORY_CALL : NotificationCompat.CATEGORY_MESSAGE)
                 .setDefaults(NotificationCompat.DEFAULT_ALL)
                 .setContentIntent(pi);
 
-        int safeId = notifId == NOTIF_ID_FOREGROUND ? notifId + 1 : notifId;
-        nm.notify(safeId, builder.build());
+        if (isCall) {
+            builder.setTimeoutAfter(MAX_CALL_INVITE_AGE_MS);
+        } else if (senderRid != null && !senderRid.isEmpty() && notifTag.startsWith("msg:")) {
+            // RemoteInput inline Quick Reply action
+            RemoteInput remoteInput = new RemoteInput.Builder(KEY_QUICK_REPLY)
+                    .setLabel("Reply")
+                    .build();
+            Intent replyIntent = new Intent(this, MainActivity.class);
+            replyIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            replyIntent.putExtra(EXTRA_NOTIF_ACTION, "quick-reply");
+            replyIntent.putExtra(EXTRA_SENDER_RID, senderRid);
+            int replyFlags = PendingIntent.FLAG_UPDATE_CURRENT |
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                            ? PendingIntent.FLAG_MUTABLE
+                            : 0);
+            PendingIntent replyPi = PendingIntent.getActivity(
+                    this,
+                    safeId + 17,
+                    replyIntent,
+                    replyFlags
+            );
+            NotificationCompat.Action replyAction = new NotificationCompat.Action.Builder(
+                    R.drawable.ic_stat_shush,
+                    "Reply",
+                    replyPi
+            ).addRemoteInput(remoteInput).build();
+            builder.addAction(replyAction);
+
+            // Mark as Read action
+            Intent readIntent = new Intent(this, MainActivity.class);
+            readIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            readIntent.putExtra(EXTRA_NOTIF_ACTION, "mark-read");
+            readIntent.putExtra(EXTRA_SENDER_RID, senderRid);
+            PendingIntent readPi = PendingIntent.getActivity(
+                    this,
+                    safeId + 31,
+                    readIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
+            builder.addAction(R.drawable.ic_stat_shush, "Mark as read", readPi);
+        }
+
+        nm.notify(notifTag, safeId, builder.build());
     }
 
     public static void clearAlertNotifications(Context ctx) {
+        unreadBySender.clear();
         if (ctx == null) return;
         NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;

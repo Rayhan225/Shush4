@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   ArrowLeft,
@@ -34,15 +34,43 @@ import {
   Search,
   ChevronUp,
   ChevronDown,
+  Eye,
+  EyeOff,
+  RefreshCw,
+  Timer,
+  BellOff,
+  Video,
+  BarChart3,
+  MapPin,
+  User,
+  Calendar,
+  CheckSquare,
+  Square,
+  PhoneCall,
+  PhoneMissed,
+  FolderOpen,
+  Type,
+  Lock,
+  Volume2,
+  VolumeX,
+  Edit3,
+  Bookmark,
 } from 'lucide-react';
 import type {
+  ChatFontSize,
   ChatMessage,
   ChatThemeId,
+  ChatWallpaperId,
   Contact,
+  ContactCardData,
   CustomSticker,
+  DisappearingTimerSec,
+  LocationData,
   MediaDownloadPreference,
   PingKind,
+  PollData,
   ReplyRef,
+  ScheduledMessageItem,
   SketchStroke,
   StickerPack,
   WatchTogetherEvent,
@@ -52,12 +80,38 @@ import { SHUSH_THEMES } from '../data/themes';
 import { Avatar } from './Avatar';
 import { formatShortTime } from './ChatListTab';
 import { ProfilePreviewModal } from './ProfilePreviewModal';
+import { FilePreviewModal } from './FilePreviewModal';
 import { ExpressionTray } from './ExpressionTray';
 import { StickerMakerModal } from './StickerMakerModal';
 import { LiveSketchModal } from './LiveSketchModal';
 import { WatchTogetherSheet } from './WatchTogetherSheet';
+import { MediaComposerModal } from './MediaComposerModal';
+import { PhotoLightboxModal, type LightboxPhotoItem } from './PhotoLightboxModal';
+import { VideoNoteModal } from './VideoNoteModal';
+import { PollCreatorModal } from './PollCreatorModal';
+import { SharedMediaSheet } from './SharedMediaSheet';
+import {
+  ChatAppearanceSheet,
+  ContactShareSheet,
+  EmojiReactionPickerSheet,
+  LinkActionSheet,
+  LocationShareSheet,
+  MessageInfoSheet,
+  ReactionDetailsSheet,
+  SelectTextSheet,
+  SendOptionsSheet,
+} from './ChatOverlays';
 import { hapticTick } from '../transport/transportClient';
 import { useBackHandler } from '../utils/backNavigation';
+import {
+  RichMessageText,
+  deleteLastGrapheme,
+  formatDaySeparator,
+  formatDisappearingLabel,
+  getChatFontClass,
+  getWallpaperCss,
+  isDifferentCalendarDay,
+} from '../utils/richText';
 import {
   SUPPORTED_LANGUAGES,
   getLanguageLabel,
@@ -65,6 +119,7 @@ import {
 } from '../utils/translator';
 import {
   extractRealWaveform,
+  formatDuration,
   getLocalMediaRecord,
   prepareLightAndHdImage,
   putLocalMediaRecord,
@@ -102,8 +157,14 @@ interface ChatDetailScreenProps {
   onBack: () => void;
   onPrewarmPeer: (contactId: string) => void;
   onTypingChange: (contactId: string, isTyping: boolean) => void;
-  onSendText: (contactId: string, text: string, replyTo?: ReplyRef) => void;
-  onSendVoice: (contactId: string, durationSec: number, waveform: number[], audioDataUrl: string) => void;
+  onSendText: (contactId: string, text: string, replyTo?: ReplyRef, opts?: { silent?: boolean }) => void;
+  onSendVoice: (
+    contactId: string,
+    durationSec: number,
+    waveform: number[],
+    audioDataUrl: string,
+    transcript?: string
+  ) => void;
   onSendPhoto: (
     contactId: string,
     payload: {
@@ -114,6 +175,8 @@ interface ChatDetailScreenProps {
       hdDataUrl: string;
       hdBytes: number;
       caption: string;
+      viewOnce?: boolean;
+      albumGroupId?: string;
     }
   ) => void;
   onSendFile: (
@@ -122,9 +185,45 @@ interface ChatDetailScreenProps {
       fileName: string;
       fileSizeBytes: number;
       mimeType: string;
-      dataUrl: string;
+      file?: Blob;
+      dataUrl?: string;
     }
   ) => void;
+  onEditMessage: (contactId: string, messageId: string, newText: string) => void;
+  onToggleStarMessage: (contactId: string, messageId: string) => void;
+  onSendPoll: (contactId: string, poll: PollData) => void;
+  onVotePoll: (contactId: string, messageId: string, optionId: string) => void;
+  onSendLocation: (contactId: string, location: LocationData) => void;
+  onSendContactCard: (contactId: string, shared: Contact) => void;
+  onSendVideoNote: (
+    contactId: string,
+    blob: Blob,
+    durationSec: number,
+    posterDataUrl?: string
+  ) => void;
+  onMarkViewOnceOpened: (contactId: string, messageId: string) => void;
+  onSetDisappearingTimer: (contactId: string, timerSec: DisappearingTimerSec) => void;
+  onSetChatWallpaper: (contactId: string, wallpaper: ChatWallpaperId, customUrl?: string) => void;
+  chatFontSize: ChatFontSize;
+  defaultChatWallpaper: ChatWallpaperId;
+  onSetChatFontSize: (size: ChatFontSize) => void;
+  scheduledMessages: ScheduledMessageItem[];
+  onScheduleMessage: (
+    contactId: string,
+    text: string,
+    scheduledFor: number,
+    replyTo?: ReplyRef,
+    silent?: boolean
+  ) => void;
+  onCancelScheduledMessage: (scheduledId: string) => void;
+  onSaveVoiceTranscript: (contactId: string, messageId: string, transcript: string) => void;
+  onAddContactFromCard: (card: ContactCardData) => void;
+  onRetryVoiceDownload: (contactId: string, messageId: string) => Promise<string | null>;
+  onPauseP2PTransfer: (transferId: string) => void;
+  onResumeP2PTransfer: (transferId: string) => void;
+  onCancelP2PTransfer: (transferId: string) => void;
+  onMarkAttachmentSaved: (contactId: string, messageId: string) => void;
+  onRemoveLocalAttachmentCopy: (contactId: string, messageId: string) => void;
   onSendSticker: (contactId: string, dataUrl: string, label?: string) => void;
   onSendGif: (contactId: string, gifUrl: string, title: string) => void;
   onSendSketchSnapshot: (contactId: string, dataUrl: string) => void;
@@ -170,14 +269,74 @@ interface ChatDetailScreenProps {
   onSecureCopy: (text: string, label: string) => void;
   onShareInvite: (handle: string, label?: string) => void;
   onNotify: (msg: string) => void;
+  focusMessageId?: string | null;
+}
+
+const DRAFTS_STORAGE_KEY = 'shush_chat_drafts_v1';
+
+function readChatDraft(contactId: string): string {
+  try {
+    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as Record<string, string>;
+    return typeof parsed[contactId] === 'string' ? parsed[contactId] : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeChatDraft(contactId: string, text: string): void {
+  try {
+    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    if (text.trim()) {
+      parsed[contactId] = text;
+    } else {
+      delete parsed[contactId];
+    }
+    localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(parsed));
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '🔥', '🙏'];
 
 function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatTransferSpeed(bps?: number): string {
+  if (!bps || !Number.isFinite(bps) || bps <= 0) return '';
+  if (bps < 1024 * 1024) return `${Math.max(1, Math.round(bps / 1024))} KB/s`;
+  return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+}
+
+function formatTransferEta(sec?: number): string {
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return '';
+  if (sec < 60) return `${Math.ceil(sec)}s left`;
+  const m = Math.floor(sec / 60);
+  const s = Math.ceil(sec % 60);
+  if (m < 60) return `${m}m ${s}s left`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m left`;
+}
+
+function pickVoiceRecorderMimeType(): string | undefined {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return undefined;
+  }
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/ogg;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+  ];
+  return candidates.find((mime) => MediaRecorder.isTypeSupported(mime));
 }
 
 function formatRelativeLastSeen(ts: number): string {
@@ -214,6 +373,30 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   onSendVoice,
   onSendPhoto,
   onSendFile,
+  onEditMessage,
+  onToggleStarMessage,
+  onSendPoll,
+  onVotePoll,
+  onSendLocation,
+  onSendContactCard,
+  onSendVideoNote,
+  onMarkViewOnceOpened,
+  onSetDisappearingTimer,
+  onSetChatWallpaper,
+  chatFontSize,
+  defaultChatWallpaper,
+  onSetChatFontSize,
+  scheduledMessages,
+  onScheduleMessage,
+  onCancelScheduledMessage,
+  onSaveVoiceTranscript,
+  onAddContactFromCard,
+  onRetryVoiceDownload,
+  onPauseP2PTransfer,
+  onResumeP2PTransfer,
+  onCancelP2PTransfer,
+  onMarkAttachmentSaved,
+  onRemoveLocalAttachmentCopy,
   onSendSticker,
   onSendGif,
   onSendSketchSnapshot,
@@ -252,15 +435,50 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   onShareInvite,
   onNotify,
   initialUnreadCount = 0,
+  focusMessageId = null,
 }) => {
-  const [draft, setDraft] = useState('');
+  const [draft, setDraft] = useState(() => readChatDraft(contact.id));
   const [draftUndoStack, setDraftUndoStack] = useState<string[]>([]);
   const [replyTo, setReplyTo] = useState<ReplyRef | null>(null);
+  const [editingMsg, setEditingMsg] = useState<ChatMessage | null>(null);
   const [selectedMsg, setSelectedMsg] = useState<ChatMessage | null>(null);
-  const [forwardingMsg, setForwardingMsg] = useState<ChatMessage | null>(null);
+  const [forwardingMsgs, setForwardingMsgs] = useState<ChatMessage[] | null>(null);
+  const [multiSelectIds, setMultiSelectIds] = useState<string[]>([]);
+  const [pendingComposerFiles, setPendingComposerFiles] = useState<File[] | null>(null);
+  const [videoNoteOpen, setVideoNoteOpen] = useState(false);
+  const [pollCreatorOpen, setPollCreatorOpen] = useState(false);
+  const [contactShareOpen, setContactShareOpen] = useState(false);
+  const [locationShareOpen, setLocationShareOpen] = useState(false);
+  const [sendOptionsOpen, setSendOptionsOpen] = useState(false);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [sharedMediaTab, setSharedMediaTab] = useState<
+    'media' | 'files' | 'voice' | 'links' | 'starred' | null
+  >(null);
+  const [messageInfoTarget, setMessageInfoTarget] = useState<ChatMessage | null>(null);
+  const [selectTextTarget, setSelectTextTarget] = useState<string | null>(null);
+  const [emojiPickerTarget, setEmojiPickerTarget] = useState<ChatMessage | null>(null);
+  const [reactionDetailsTarget, setReactionDetailsTarget] = useState<ChatMessage | null>(null);
+  const [activeLinkUrl, setActiveLinkUrl] = useState<string | null>(null);
+  const [dragOverFiles, setDragOverFiles] = useState(false);
+  const [expandedTranscripts, setExpandedTranscripts] = useState<Record<string, boolean>>({});
+  const [playingVideoNoteId, setPlayingVideoNoteId] = useState<string | null>(null);
+  const [mutedVideoNotes, setMutedVideoNotes] = useState<Record<string, boolean>>({});
   const [attachOpen, setAttachOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [showSafetyCode, setShowSafetyCode] = useState(false);
+
+  // Sync per-chat draft to localStorage so Chats list shows "Draft: ..."
+  useEffect(() => {
+    setDraft(readChatDraft(contact.id));
+    setEditingMsg(null);
+    setMultiSelectIds([]);
+  }, [contact.id]);
+
+  useEffect(() => {
+    if (!editingMsg) {
+      writeChatDraft(contact.id, draft);
+    }
+  }, [contact.id, draft, editingMsg]);
 
   const [expressionOpen, setExpressionOpen] = useState(false);
   const [translatorOpen, setTranslatorOpen] = useState(false);
@@ -298,6 +516,14 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
       setSketchOpen(true);
     }
   }, [autoOpenSketchTick]);
+
+  useEffect(() => {
+    if (!focusMessageId) return;
+    const t = window.setTimeout(() => {
+      jumpToMessage(focusMessageId);
+    }, 160);
+    return () => window.clearTimeout(t);
+  }, [focusMessageId, contact.id]);
 
   // Flush any pending unsend if user leaves chat before the 3.8s grace timer finishes
   useEffect(() => {
@@ -351,7 +577,9 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
 
   const [resolvedMedia, setResolvedMedia] = useState<Record<string, string>>({});
   const [lightboxMsg, setLightboxMsg] = useState<ChatMessage | null>(null);
+  const [previewFileMsgId, setPreviewFileMsgId] = useState<string | null>(null);
   const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
+  const [retryingVoiceIds, setRetryingVoiceIds] = useState<Record<string, boolean>>({});
   const [storagePrompt, setStoragePrompt] = useState<{
     msg: ChatMessage;
     kind: 'hd-photo' | 'file';
@@ -359,14 +587,53 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   const [rememberChoice, setRememberChoice] = useState(false);
 
   // Android Back Arrow / Edge-Swipe Gestures: strictly ONE state back at a time
+  useBackHandler(Boolean(pendingComposerFiles), 102, () => {
+    setPendingComposerFiles(null);
+  });
   useBackHandler(Boolean(lightboxMsg), 100, () => {
     setLightboxMsg(null);
+  });
+  useBackHandler(Boolean(emojiPickerTarget), 96, () => {
+    setEmojiPickerTarget(null);
+  });
+  useBackHandler(Boolean(activeLinkUrl), 95, () => {
+    setActiveLinkUrl(null);
+  });
+  useBackHandler(Boolean(sharedMediaTab), 94, () => {
+    setSharedMediaTab(null);
+  });
+  useBackHandler(appearanceOpen, 93, () => {
+    setAppearanceOpen(false);
+  });
+  useBackHandler(Boolean(messageInfoTarget), 92, () => {
+    setMessageInfoTarget(null);
+  });
+  useBackHandler(Boolean(selectTextTarget), 92, () => {
+    setSelectTextTarget(null);
+  });
+  useBackHandler(Boolean(reactionDetailsTarget), 92, () => {
+    setReactionDetailsTarget(null);
+  });
+  useBackHandler(sendOptionsOpen, 92, () => {
+    setSendOptionsOpen(false);
+  });
+  useBackHandler(contactShareOpen, 92, () => {
+    setContactShareOpen(false);
+  });
+  useBackHandler(locationShareOpen, 92, () => {
+    setLocationShareOpen(false);
+  });
+  useBackHandler(pollCreatorOpen, 92, () => {
+    setPollCreatorOpen(false);
+  });
+  useBackHandler(videoNoteOpen, 96, () => {
+    setVideoNoteOpen(false);
   });
   useBackHandler(Boolean(selectedMsg), 85, () => {
     setSelectedMsg(null);
   });
-  useBackHandler(Boolean(forwardingMsg), 84, () => {
-    setForwardingMsg(null);
+  useBackHandler(Boolean(forwardingMsgs), 84, () => {
+    setForwardingMsgs(null);
   });
   useBackHandler(Boolean(storagePrompt), 83, () => {
     setStoragePrompt(null);
@@ -390,6 +657,13 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   useBackHandler(infoOpen, 80, () => {
     setInfoOpen(false);
   });
+  useBackHandler(multiSelectIds.length > 0, 76, () => {
+    setMultiSelectIds([]);
+  });
+  useBackHandler(Boolean(editingMsg), 70, () => {
+    setEditingMsg(null);
+    setDraft(readChatDraft(contact.id));
+  });
   useBackHandler(attachOpen, 65, () => {
     setAttachOpen(false);
   });
@@ -408,30 +682,53 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   const [voiceSpeed, setVoiceSpeed] = useState<1 | 1.5 | 2>(1);
   const [voiceProgress, setVoiceProgress] = useState<Record<string, number>>({});
   const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const voiceSpeedRef = useRef<1 | 1.5 | 2>(1);
+  voiceSpeedRef.current = voiceSpeed;
+  const voiceProgressRef = useRef<Record<string, number>>({});
+  voiceProgressRef.current = voiceProgress;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const resolvedMediaRef = useRef(resolvedMedia);
+  resolvedMediaRef.current = resolvedMedia;
+  const scrubbingVoiceIdRef = useRef<string | null>(null);
 
-  // Real microphone voice recording (strict auto-stop on leave/unmount)
+  // Real microphone voice recording (Opus speech compression + pause/resume + hold-to-record + live speech transcript)
   const [isRecording, setIsRecording] = useState(false);
+  const [isRecordingPaused, setIsRecordingPaused] = useState(false);
+  const [isRecordingLocked, setIsRecordingLocked] = useState(false);
+  const [recordingSlideDx, setRecordingSlideDx] = useState(0);
   const [recordingSec, setRecordingSec] = useState(0);
   const [recordingBars, setRecordingBars] = useState<number[]>([]);
   const isRecordingRef = useRef(false);
+  const recordingPausedRef = useRef(false);
+  const recordingLockedRef = useRef(false);
+  const recordingAccumMsRef = useRef(0);
+  const recordingSegmentStartRef = useRef(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const analyserRef = useRef<{ ctx: AudioContext; analyser: AnalyserNode } | null>(null);
+  const recordingTranscriptRef = useRef<string>('');
+  const speechRecRef = useRef<{ stop: () => void } | null>(null);
+  const micHoldRef = useRef<{ startX: number; startY: number; startAt: number; active: boolean } | null>(null);
+  const sendHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sendHoldTriggeredRef = useRef(false);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isTypingSentRef = useRef(false);
 
-  // Swipe-to-reply gesture
+  // Swipe-to-reply + double-tap quick-react gesture
   const [swipeMsgId, setSwipeMsgId] = useState<string | null>(null);
   const [swipeDx, setSwipeDx] = useState(0);
   const swipeDxRef = useRef(0);
   const swipeStartRef = useRef<{ x: number; y: number; msg: ChatMessage } | null>(null);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTapMsgRef = useRef<{ id: string; at: number } | null>(null);
 
-  // Instant in-conversation message search
+  // Instant in-conversation message search + Jump-to-Date
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const dateJumpInputRef = useRef<HTMLInputElement>(null);
   useBackHandler(searchOpen, 78, () => {
     setSearchOpen(false);
     setSearchQuery('');
@@ -496,11 +793,12 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
     prevMsgCountRef.current = messages.length;
   }, [messages.length, contact.id]);
 
-  // Hydrate HD photos & voice audio stored in IndexedDB
+  // Hydrate HD photos, voice audio & circular video notes stored in IndexedDB
   useEffect(() => {
     let active = true;
     for (const m of messages) {
-      const mediaId = m.attachment?.localMediaId || m.voiceNote?.mediaLocalId;
+      const mediaId =
+        m.attachment?.localMediaId || m.voiceNote?.mediaLocalId || m.videoNote?.localMediaId;
       if (mediaId && !resolvedMedia[mediaId]) {
         void getLocalMediaRecord(mediaId).then((val) => {
           if (active && val) {
@@ -518,6 +816,19 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   const abortVoiceRecording = () => {
     if (!isRecordingRef.current) return;
     isRecordingRef.current = false;
+    recordingPausedRef.current = false;
+    recordingLockedRef.current = false;
+    recordingAccumMsRef.current = 0;
+    recordingSegmentStartRef.current = 0;
+    recordingTranscriptRef.current = '';
+    if (speechRecRef.current) {
+      try {
+        speechRecRef.current.stop();
+      } catch {
+        // Ignore
+      }
+      speechRecRef.current = null;
+    }
     if (recordTimerRef.current) {
       clearInterval(recordTimerRef.current);
       recordTimerRef.current = null;
@@ -538,6 +849,9 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
       mr.stream.getTracks().forEach((t) => t.stop());
     }
     setIsRecording(false);
+    setIsRecordingPaused(false);
+    setIsRecordingLocked(false);
+    setRecordingSlideDx(0);
     setRecordingSec(0);
     setRecordingBars([]);
   };
@@ -562,43 +876,155 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
     };
   }, []);
 
-  // Real voice note playback
+  // Live playback speed adjustment without restarting audio
+  useEffect(() => {
+    if (audioElRef.current) {
+      audioElRef.current.playbackRate = voiceSpeed;
+    }
+  }, [voiceSpeed]);
+
+  // Real voice note playback with direct IndexedDB hydration + automatic retry recovery
   useEffect(() => {
     if (!playingVoiceId) return;
-    const msg = messages.find((m) => m.id === playingVoiceId);
-    if (!msg?.voiceNote) return;
+    let cancelled = false;
+    let activeAudio: HTMLAudioElement | null = null;
 
-    const src =
-      msg.voiceNote.audioDataUrl ||
-      (msg.voiceNote.mediaLocalId ? resolvedMedia[msg.voiceNote.mediaLocalId] : undefined);
+    const loadAndPlay = async () => {
+      const msg = messagesRef.current.find((m) => m.id === playingVoiceId);
+      if (!msg?.voiceNote) {
+        if (!cancelled) setPlayingVoiceId(null);
+        return;
+      }
 
-    if (!src) {
-      onNotify('Voice audio not found locally.');
-      setPlayingVoiceId(null);
-      return;
-    }
+      const mediaLocalId = msg.voiceNote.mediaLocalId;
+      let src =
+        msg.voiceNote.audioDataUrl ||
+        (mediaLocalId ? resolvedMediaRef.current[mediaLocalId] : undefined);
 
-    const audio = new Audio(src);
-    audio.playbackRate = voiceSpeed;
-    audioElRef.current = audio;
-    audio.ontimeupdate = () => {
-      if (audio.duration > 0) {
-        setVoiceProgress((p) => ({ ...p, [playingVoiceId]: audio.currentTime / audio.duration }));
+      // Hydrate directly from IndexedDB to avoid any race before resolvedMedia catches up
+      if (!src && mediaLocalId) {
+        try {
+          const hydrated = await getLocalMediaRecord(mediaLocalId);
+          if (hydrated) {
+            src = hydrated;
+            if (!cancelled) {
+              setResolvedMedia((prev) =>
+                prev[mediaLocalId] ? prev : { ...prev, [mediaLocalId]: hydrated }
+              );
+            }
+          }
+        } catch {
+          // Continue to retry path
+        }
+      }
+
+      // If still missing but recoverable blob metadata exists, fetch & decrypt it cleanly
+      if (!src && msg.voiceNote.blobId && msg.voiceNote.keyB64) {
+        if (!cancelled) {
+          setRetryingVoiceIds((p) => ({ ...p, [msg.id]: true }));
+        }
+        try {
+          const recovered = await onRetryVoiceDownload(contact.id, msg.id);
+          if (recovered) {
+            src = recovered;
+            if (mediaLocalId && !cancelled) {
+              setResolvedMedia((prev) => ({ ...prev, [mediaLocalId]: recovered }));
+            }
+          }
+        } finally {
+          if (!cancelled) {
+            setRetryingVoiceIds((p) => ({ ...p, [msg.id]: false }));
+          }
+        }
+      }
+
+      if (cancelled) return;
+
+      if (!src) {
+        onNotify('Voice audio could not be loaded locally.');
+        setPlayingVoiceId(null);
+        return;
+      }
+
+      const audio = new Audio(src);
+      audio.playbackRate = voiceSpeedRef.current;
+      activeAudio = audio;
+      audioElRef.current = audio;
+
+      const applyInitialSeek = () => {
+        const savedRatio = voiceProgressRef.current[playingVoiceId] || 0;
+        if (savedRatio > 0.01 && savedRatio < 0.98 && Number.isFinite(audio.duration) && audio.duration > 0) {
+          try {
+            audio.currentTime = savedRatio * audio.duration;
+          } catch {
+            // Ignore seek failure before metadata ready
+          }
+        }
+      };
+
+      audio.onloadedmetadata = applyInitialSeek;
+      audio.ontimeupdate = () => {
+        if (scrubbingVoiceIdRef.current === playingVoiceId) return;
+        const duration =
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? audio.duration
+            : msg.voiceNote?.durationSec || 1;
+        setVoiceProgress((p) => ({
+          ...p,
+          [playingVoiceId]: Math.max(0, Math.min(1, audio.currentTime / duration)),
+        }));
+      };
+      audio.onended = () => {
+        setPlayingVoiceId(null);
+        setVoiceProgress((p) => ({ ...p, [playingVoiceId]: 0 }));
+      };
+
+      try {
+        await audio.play();
+        applyInitialSeek();
+      } catch {
+        if (!cancelled) setPlayingVoiceId(null);
       }
     };
-    audio.onended = () => {
-      setPlayingVoiceId(null);
-      setVoiceProgress((p) => ({ ...p, [playingVoiceId]: 0 }));
-    };
-    void audio.play().catch(() => {
-      setPlayingVoiceId(null);
-    });
+
+    void loadAndPlay();
 
     return () => {
-      audio.pause();
-      audioElRef.current = null;
+      cancelled = true;
+      if (activeAudio) {
+        activeAudio.pause();
+        activeAudio.ontimeupdate = null;
+        activeAudio.onended = null;
+      }
+      if (audioElRef.current === activeAudio) {
+        audioElRef.current = null;
+      }
     };
-  }, [playingVoiceId, voiceSpeed, messages, resolvedMedia, onNotify]);
+  }, [playingVoiceId, contact.id, onRetryVoiceDownload, onNotify]);
+
+  const scrubVoiceAtPointer = (
+    e: React.PointerEvent<HTMLDivElement>,
+    msgId: string,
+    fallbackDurationSec: number
+  ) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    setVoiceProgress((p) => ({ ...p, [msgId]: ratio }));
+    if (playingVoiceId === msgId && audioElRef.current) {
+      const dur =
+        Number.isFinite(audioElRef.current.duration) && audioElRef.current.duration > 0
+          ? audioElRef.current.duration
+          : fallbackDurationSec;
+      if (dur > 0) {
+        try {
+          audioElRef.current.currentTime = ratio * dur;
+        } catch {
+          // Ignore seek errors on unbuffered streams
+        }
+      }
+    }
+  };
 
   const handleDraftChange = (val: string) => {
     setDraft(val);
@@ -776,7 +1202,7 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
     }
   };
 
-  const handleSend = () => {
+  const handleSend = (opts?: { silent?: boolean }) => {
     const clean = draft.trim();
     if (!clean) return;
     hapticTick(8);
@@ -785,33 +1211,99 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
       onTypingChange(contact.id, false);
     }
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-    onSendText(contact.id, clean, replyTo || undefined);
-    setDraft('');
-    setDraftUndoStack([]);
-    setReplyTo(null);
+    if (editingMsg) {
+      onEditMessage(contact.id, editingMsg.id, clean);
+      setEditingMsg(null);
+      setDraft(readChatDraft(contact.id));
+      setDraftUndoStack([]);
+    } else {
+      onSendText(contact.id, clean, replyTo || undefined, opts);
+      setDraft('');
+      writeChatDraft(contact.id, '');
+      setDraftUndoStack([]);
+      setReplyTo(null);
+    }
     if (composerInputRef.current) {
       composerInputRef.current.style.height = 'auto';
       composerInputRef.current.focus({ preventScroll: true });
     }
   };
 
-  const startVoiceRecording = async () => {
+  const startVoiceRecording = async (locked = true) => {
     if (isRecordingRef.current) return;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
       hapticTick(15);
       isRecordingRef.current = true;
+      recordingPausedRef.current = false;
+      recordingLockedRef.current = locked;
+      recordingAccumMsRef.current = 0;
+      recordingSegmentStartRef.current = Date.now();
+      recordingTranscriptRef.current = '';
       setIsRecording(true);
+      setIsRecordingPaused(false);
+      setIsRecordingLocked(locked);
+      setRecordingSlideDx(0);
       setRecordingSec(0);
       setRecordingBars([]);
       recordedChunksRef.current = [];
 
-      const mr = new MediaRecorder(stream);
+      // Optional live on-device speech-to-text capture if supported by Android WebView / browser
+      try {
+        const SpeechRec =
+          (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
+            .SpeechRecognition ||
+          (window as unknown as { webkitSpeechRecognition?: new () => unknown })
+            .webkitSpeechRecognition;
+        if (SpeechRec) {
+          const rec = new SpeechRec() as {
+            continuous: boolean;
+            interimResults: boolean;
+            lang: string;
+            onresult: ((ev: { results: ArrayLike<{ 0?: { transcript?: string } }> }) => void) | null;
+            start: () => void;
+            stop: () => void;
+          };
+          rec.continuous = true;
+          rec.interimResults = true;
+          rec.lang = preferredLanguage || navigator.language || 'en-US';
+          rec.onresult = (ev) => {
+            const parts: string[] = [];
+            for (let i = 0; i < ev.results.length; i += 1) {
+              const t = ev.results[i]?.[0]?.transcript;
+              if (t) parts.push(t.trim());
+            }
+            recordingTranscriptRef.current = parts.join(' ').trim();
+          };
+          rec.start();
+          speechRecRef.current = rec;
+        }
+      } catch {
+        // Speech recognition is strictly optional
+      }
+
+      const preferredMime = pickVoiceRecorderMimeType();
+      let mr: MediaRecorder;
+      try {
+        mr = new MediaRecorder(stream, {
+          ...(preferredMime ? { mimeType: preferredMime } : {}),
+          audioBitsPerSecond: 28_000,
+        });
+      } catch {
+        mr = preferredMime ? new MediaRecorder(stream, { mimeType: preferredMime }) : new MediaRecorder(stream);
+      }
       mediaRecorderRef.current = mr;
       mr.ondataavailable = (e) => {
         if (e.data.size > 0) recordedChunksRef.current.push(e.data);
       };
-      mr.start();
+      mr.start(250);
 
       const AudioCtx =
         window.AudioContext ||
@@ -824,9 +1316,11 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
       analyserRef.current = { ctx: audioCtx, analyser };
       const freqData = new Uint8Array(analyser.frequencyBinCount);
 
-      const started = Date.now();
       recordTimerRef.current = setInterval(() => {
-        setRecordingSec(Math.max(1, Math.floor((Date.now() - started) / 1000)));
+        if (recordingPausedRef.current) return;
+        const elapsedMs =
+          recordingAccumMsRef.current + (Date.now() - recordingSegmentStartRef.current);
+        setRecordingSec(Math.max(1, Math.floor(elapsedMs / 1000)));
         analyser.getByteFrequencyData(freqData);
         const avg = freqData.reduce((a, b) => a + b, 0) / Math.max(1, freqData.length);
         const norm = Math.max(0.15, Math.min(1, avg / 140));
@@ -837,9 +1331,57 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
     }
   };
 
+  const togglePauseVoiceRecording = () => {
+    const mr = mediaRecorderRef.current;
+    if (!isRecordingRef.current || !mr) return;
+    hapticTick(8);
+    if (!recordingPausedRef.current) {
+      recordingAccumMsRef.current += Date.now() - recordingSegmentStartRef.current;
+      recordingPausedRef.current = true;
+      setIsRecordingPaused(true);
+      if (mr.state === 'recording' && typeof mr.pause === 'function') {
+        try {
+          mr.pause();
+        } catch {
+          // Ignore browsers without pause support
+        }
+      }
+    } else {
+      recordingSegmentStartRef.current = Date.now();
+      recordingPausedRef.current = false;
+      setIsRecordingPaused(false);
+      if (mr.state === 'paused' && typeof mr.resume === 'function') {
+        try {
+          mr.resume();
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  };
+
   const stopVoiceRecording = (send: boolean) => {
     if (!isRecordingRef.current) return;
+    const totalElapsedMs =
+      recordingAccumMsRef.current +
+      (recordingPausedRef.current ? 0 : Date.now() - recordingSegmentStartRef.current);
+    const finalSec = Math.max(1, Math.round(totalElapsedMs / 1000));
+    const capturedTranscript = recordingTranscriptRef.current.trim() || undefined;
+
     isRecordingRef.current = false;
+    recordingPausedRef.current = false;
+    recordingLockedRef.current = false;
+    recordingAccumMsRef.current = 0;
+    recordingSegmentStartRef.current = 0;
+    recordingTranscriptRef.current = '';
+    if (speechRecRef.current) {
+      try {
+        speechRecRef.current.stop();
+      } catch {
+        // Ignore
+      }
+      speechRecRef.current = null;
+    }
     if (recordTimerRef.current) {
       clearInterval(recordTimerRef.current);
       recordTimerRef.current = null;
@@ -847,10 +1389,12 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
     analyserRef.current?.ctx.close().catch(() => undefined);
     analyserRef.current = null;
 
-    const finalSec = Math.max(1, recordingSec);
     const mr = mediaRecorderRef.current;
     mediaRecorderRef.current = null;
     setIsRecording(false);
+    setIsRecordingPaused(false);
+    setIsRecordingLocked(false);
+    setRecordingSlideDx(0);
     setRecordingSec(0);
     setRecordingBars([]);
 
@@ -858,14 +1402,21 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
       mr.onstop = async () => {
         mr.stream.getTracks().forEach((t) => t.stop());
         if (!send) return;
-        const blob = new Blob(recordedChunksRef.current, { type: mr.mimeType || 'audio/webm' });
+        const blob = new Blob(recordedChunksRef.current, { type: mr.mimeType || 'audio/webm;codecs=opus' });
         const [waveform, dataUrl] = await Promise.all([
-          extractRealWaveform(blob, 24),
+          extractRealWaveform(blob, 28),
           readFileAsDataUrl(blob),
         ]);
         hapticTick(10);
-        onSendVoice(contact.id, finalSec, waveform, dataUrl);
+        onSendVoice(contact.id, finalSec, waveform, dataUrl, capturedTranscript);
       };
+      try {
+        if (mr.state === 'paused' && typeof mr.resume === 'function') {
+          mr.resume();
+        }
+      } catch {
+        // Ignore
+      }
       mr.stop();
     } else if (mr) {
       mr.stream.getTracks().forEach((t) => t.stop());
@@ -873,66 +1424,83 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   };
 
   const handlePhotoFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setAttachOpen(false);
-    if (file.type.startsWith('video/')) {
-      if (file.size > 64 * 1024 * 1024) {
-        onNotify('Please pick a video under 64 MB.');
-        e.target.value = '';
-        return;
-      }
-      try {
-        const dataUrl = await readFileAsDataUrl(file);
-        hapticTick(10);
-        onSendFile(contact.id, {
-          fileName: file.name || `video_${Date.now()}.mp4`,
-          fileSizeBytes: file.size,
-          mimeType: file.type || 'video/mp4',
-          dataUrl,
-        });
-      } catch {
-        onNotify('Could not read that video.');
-      }
-      e.target.value = '';
-      return;
-    }
-    try {
-      const prepared = await prepareLightAndHdImage(file, bandwidthSaver);
-      hapticTick(10);
-      onSendPhoto(contact.id, {
-        fileName: file.name || `photo_${Date.now()}.jpg`,
-        ...prepared,
-        caption: '',
-      });
-    } catch {
-      onNotify('Could not process that photo.');
-    }
+    const picked = Array.from(e.target.files || []);
     e.target.value = '';
+    if (picked.length === 0) return;
+    setAttachOpen(false);
+    hapticTick(8);
+    // Open native Pre-Send Media Composer (supports captions, View-Once, rotate/crop/draw/blur, multi-photo!)
+    setPendingComposerFiles(picked);
+  };
+
+  const handleSendComposedMedia = async (
+    items: { file: File; caption: string; viewOnce: boolean }[]
+  ) => {
+    setPendingComposerFiles(null);
+    const albumGroupId = items.length > 1 ? `alb-${Date.now()}` : undefined;
+    for (const item of items) {
+      if (item.file.type.startsWith('video/')) {
+        onSendFile(contact.id, {
+          fileName: item.file.name || `video_${Date.now()}.mp4`,
+          fileSizeBytes: item.file.size,
+          mimeType: item.file.type || 'video/mp4',
+          file: item.file,
+        });
+      } else {
+        try {
+          const prepared = await prepareLightAndHdImage(item.file, bandwidthSaver);
+          onSendPhoto(contact.id, {
+            fileName: item.file.name || `photo_${Date.now()}.jpg`,
+            ...prepared,
+            caption: item.caption,
+            viewOnce: item.viewOnce || undefined,
+            albumGroupId,
+          });
+        } catch {
+          onNotify('Could not process one of the selected photos.');
+        }
+      }
+    }
   };
 
   const handleGeneralFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const picked = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (picked.length === 0) return;
     setAttachOpen(false);
-    if (file.size > 64 * 1024 * 1024) {
-      onNotify('Please pick a file under 64 MB.');
-      e.target.value = '';
-      return;
-    }
-    try {
-      const dataUrl = await readFileAsDataUrl(file);
-      hapticTick(10);
+    hapticTick(10);
+    for (const file of picked) {
       onSendFile(contact.id, {
         fileName: file.name,
         fileSizeBytes: file.size,
         mimeType: file.type || 'application/octet-stream',
-        dataUrl,
+        file,
       });
-    } catch {
-      onNotify('Could not read that file.');
     }
-    e.target.value = '';
+  };
+
+  const handleDropFiles = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragOverFiles(false);
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (files.length === 0) return;
+    const mediaFiles = files.filter(
+      (f) => f.type.startsWith('image/') || f.type.startsWith('video/')
+    );
+    const otherFiles = files.filter(
+      (f) => !f.type.startsWith('image/') && !f.type.startsWith('video/')
+    );
+    if (mediaFiles.length > 0) {
+      setPendingComposerFiles(mediaFiles);
+    }
+    for (const f of otherFiles) {
+      onSendFile(contact.id, {
+        fileName: f.name,
+        fileSizeBytes: f.size,
+        mimeType: f.type || 'application/octet-stream',
+        file: f,
+      });
+    }
   };
 
   const executeMediaDownload = async (
@@ -954,15 +1522,24 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
 
   const requestMediaDownload = (msg: ChatMessage, kind: 'hd-photo' | 'file') => {
     if (downloadingIds[msg.id]) return;
-    if (kind === 'file' && msg.attachment?.localMediaId && resolvedMedia[msg.attachment.localMediaId]) {
-      const url = resolvedMedia[msg.attachment.localMediaId];
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = msg.attachment.fileName || 'shush-file';
-      a.target = '_blank';
-      a.rel = 'noopener noreferrer';
-      a.click();
-      return;
+    if (kind === 'file') {
+      const att = msg.attachment;
+      if (att?.localMediaId) {
+        hapticTick(8);
+        setPreviewFileMsgId(msg.id);
+        return;
+      }
+      if (att?.transferMode === 'p2p' && att.transferId) {
+        if (att.transferState === 'completed') {
+          onNotify('Local copy was removed from this device.');
+          return;
+        }
+        if (att.transferState === 'paused' || att.transferState === 'failed' || att.transferState === 'waiting-peer') {
+          hapticTick(8);
+          onResumeP2PTransfer(att.transferId);
+        }
+        return;
+      }
     }
     if (mediaDownloadPreference === 'ask') {
       setRememberChoice(false);
@@ -972,7 +1549,15 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
     }
   };
 
+  const toggleMultiSelect = (msgId: string) => {
+    hapticTick(6);
+    setMultiSelectIds((prev) =>
+      prev.includes(msgId) ? prev.filter((id) => id !== msgId) : [...prev, msgId]
+    );
+  };
+
   const handlePointerDownMsg = (e: React.PointerEvent, msg: ChatMessage) => {
+    if (multiSelectIds.length > 0) return;
     swipeDxRef.current = 0;
     swipeStartRef.current = { x: e.clientX, y: e.clientY, msg };
     if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
@@ -1013,16 +1598,40 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         m.type === 'voice'
           ? 'Voice message'
           : m.type === 'image'
-            ? 'Photo'
-            : m.attachment?.mimeType?.startsWith('video/')
-              ? 'Video'
-              : m.text || m.attachment?.fileName || 'Attachment';
+            ? m.viewOnce
+              ? 'View-once photo'
+              : 'Photo'
+            : m.type === 'video-note'
+              ? 'Video note'
+              : m.type === 'poll'
+                ? `Poll: ${m.poll?.question || ''}`
+                : m.type === 'location'
+                  ? m.location?.label || 'Shared location'
+                  : m.type === 'contact-card'
+                    ? m.contactCard?.displayName || 'Contact'
+                    : m.attachment?.mimeType?.startsWith('video/')
+                      ? 'Video'
+                      : m.text || m.attachment?.fileName || 'Attachment';
       setReplyTo({
         messageId: m.id,
         senderName: m.sender === 'me' ? 'You' : contact.displayName,
         preview: previewText,
       });
       requestAnimationFrame(() => composerInputRef.current?.focus({ preventScroll: true }));
+    } else if (swipeStartRef.current && Math.abs(currentDx) < 8) {
+      // Double-tap a message to quick-react ❤️
+      const m = swipeStartRef.current.msg;
+      if (m.type !== 'call-event') {
+        const now = Date.now();
+        const prevTap = lastTapMsgRef.current;
+        if (prevTap && prevTap.id === m.id && now - prevTap.at < 280) {
+          lastTapMsgRef.current = null;
+          hapticTick(10);
+          onToggleReaction(contact.id, m.id, '❤️');
+        } else {
+          lastTapMsgRef.current = { id: m.id, at: now };
+        }
+      }
     }
     swipeStartRef.current = null;
     swipeDxRef.current = 0;
@@ -1038,6 +1647,30 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
     }
     return att.lightDataUrl || att.microPreviewDataUrl;
   };
+
+  const galleryLightboxPhotos = useMemo<LightboxPhotoItem[]>(() => {
+    return messages
+      .filter((m) => (m.type === 'image' || m.type === 'sketch') && !m.viewOnce && !m.viewOnceOpened)
+      .map((m) => {
+        const att = m.attachment;
+        const src =
+          (att?.localMediaId && resolvedMedia[att.localMediaId]) ||
+          att?.lightDataUrl ||
+          att?.microPreviewDataUrl ||
+          '';
+        return {
+          messageId: m.id,
+          src,
+          caption: m.text || undefined,
+          senderName: m.sender === 'me' ? 'You' : getContactDisplayName(contact),
+          timestamp: m.timestamp,
+          hdAvailable: att?.hdAvailable,
+          hdDownloaded: att?.hdDownloaded,
+          fileName: att?.fileName,
+        };
+      })
+      .filter((it) => Boolean(it.src));
+  }, [messages, resolvedMedia, contact]);
 
   const shownName = getContactDisplayName(contact);
 
@@ -1061,13 +1694,23 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
   const currentPinned = pinnedMessages.length > 0 ? pinnedMessages[activePinIndex % pinnedMessages.length] : null;
 
   const isVisibleOnline = showActiveStatus && contact.isOnline;
-  const statusLine = contact.isTyping
-    ? 'typing...'
-    : isVisibleOnline
-      ? 'Active now'
-      : showLastSeen && contact.lastSeenAt
-        ? formatRelativeLastSeen(contact.lastSeenAt)
-        : 'Messages deliver automatically';
+  const activeWallpaper = contact.chatWallpaper || defaultChatWallpaper || 'none';
+  const wallpaperStyle = getWallpaperCss(activeWallpaper, contact.customWallpaperUrl);
+  const disappearingSec = (contact.disappearingTimerSec || 0) as DisappearingTimerSec;
+  const statusLine = contact.isSelfNotes
+    ? 'Encrypted private notes · Only on your devices'
+    : contact.isTyping
+      ? 'typing...'
+      : isVisibleOnline
+        ? 'Active now'
+        : showLastSeen && contact.lastSeenAt
+          ? formatRelativeLastSeen(contact.lastSeenAt)
+          : 'Messages deliver automatically';
+
+  const selectedMultiMessages = useMemo(
+    () => messages.filter((m) => multiSelectIds.includes(m.id)),
+    [messages, multiSelectIds]
+  );
 
   return (
     <motion.div
@@ -1088,107 +1731,193 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         </div>
       )}
 
-      {/* Floating Header */}
-      <header className="shrink-0 min-h-[56px] px-2 pt-[calc(0.6rem+env(safe-area-inset-top))] pb-2 flex items-center justify-between gap-1 bg-[var(--shush-bg)]/95 backdrop-blur-md border-b border-[var(--shush-border)] z-20">
-        <div className="flex items-center gap-1 min-w-0 flex-1">
-          <button
-            type="button"
-            onClick={onBack}
-            aria-label="Back to chats"
-            className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--shush-fg)] hover:bg-[var(--shush-surface)] active:scale-95 transition-all shrink-0"
-          >
-            <ArrowLeft className="w-5 h-5" />
-          </button>
+      {/* Floating Header (switches cleanly into Android Multi-Select Action Bar when selecting) */}
+      {multiSelectIds.length > 0 ? (
+        <header className="shrink-0 min-h-[56px] px-2 pt-[calc(0.6rem+env(safe-area-inset-top))] pb-2 flex items-center justify-between gap-1 bg-[var(--shush-surface)] border-b border-[var(--shush-border)] z-20 select-none">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setMultiSelectIds([])}
+              aria-label="Exit selection"
+              className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--shush-fg)] hover:bg-[var(--shush-elevated)] active:scale-95"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <span className="font-display font-bold text-[16px] tabular-nums">
+              {multiSelectIds.length} selected
+            </span>
+          </div>
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                hapticTick(8);
+                selectedMultiMessages.forEach((m) => onToggleStarMessage(contact.id, m.id));
+                setMultiSelectIds([]);
+                onNotify('Updated starred messages.');
+              }}
+              aria-label="Star selected"
+              className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--shush-fg)] hover:bg-[var(--shush-elevated)] active:scale-95"
+            >
+              <Star className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const combined = selectedMultiMessages
+                  .map((m) => m.text || m.attachment?.fileName || `[${m.type}]`)
+                  .join('\n');
+                if (combined) onSecureCopy(combined, `${selectedMultiMessages.length} messages`);
+                setMultiSelectIds([]);
+              }}
+              aria-label="Copy selected"
+              className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--shush-fg)] hover:bg-[var(--shush-elevated)] active:scale-95"
+            >
+              <Copy className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setForwardingMsgs(selectedMultiMessages);
+                setMultiSelectIds([]);
+              }}
+              aria-label="Forward selected"
+              className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--shush-fg)] hover:bg-[var(--shush-elevated)] active:scale-95"
+            >
+              <Forward className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                hapticTick(12);
+                selectedMultiMessages.forEach((m) => onDeleteMessage(contact.id, m.id));
+                setMultiSelectIds([]);
+                onNotify(`Deleted ${selectedMultiMessages.length} message${selectedMultiMessages.length === 1 ? '' : 's'}.`);
+              }}
+              aria-label="Delete selected"
+              className="w-11 h-11 rounded-full flex items-center justify-center text-rose-400 hover:bg-rose-500/10 active:scale-95"
+            >
+              <Trash2 className="w-5 h-5" />
+            </button>
+          </div>
+        </header>
+      ) : (
+        <header className="shrink-0 min-h-[56px] px-2 pt-[calc(0.6rem+env(safe-area-inset-top))] pb-2 flex items-center justify-between gap-1 bg-[var(--shush-bg)]/95 backdrop-blur-md border-b border-[var(--shush-border)] z-20 select-none">
+          <div className="flex items-center gap-1 min-w-0 flex-1">
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="Back to chats"
+              className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--shush-fg)] hover:bg-[var(--shush-surface)] active:scale-95 transition-all shrink-0"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setProfilePreviewOpen(true)}
-            aria-label={`Preview ${shownName}'s profile picture`}
-            className="shrink-0 rounded-full active:scale-95 transition-transform"
-          >
-            <Avatar
-              name={shownName}
-              initials={contact.initials}
-              avatarUrl={contact.avatarUrl}
-              accentTone={contact.accentTone}
-              isOnline={isVisibleOnline}
-              size="sm"
-            />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setNickEditDraft(contact.nickname || '');
-              setInfoOpen(true);
-            }}
-            className="flex items-center min-w-0 flex-1 text-left py-1 pl-2 rounded-xl"
-          >
-            <div className="min-w-0 flex-1">
-              <div className="font-display font-semibold text-[15.5px] leading-tight truncate">
-                {shownName}
+            {contact.isSelfNotes ? (
+              <div className="w-9 h-9 rounded-full bg-[var(--shush-accent-soft)] border border-[var(--shush-accent)]/35 text-[var(--shush-accent)] flex items-center justify-center shrink-0">
+                <Bookmark className="w-4 h-4" />
               </div>
-              <div
-                className={`text-[11.5px] truncate leading-tight mt-0.5 ${
-                  contact.isTyping
-                    ? 'text-[var(--shush-accent)] font-medium'
-                    : isVisibleOnline
-                      ? 'text-[var(--shush-secondary)]'
-                      : 'text-[var(--shush-muted)]'
-                }`}
+            ) : (
+              <button
+                type="button"
+                onClick={() => setProfilePreviewOpen(true)}
+                aria-label={`Preview ${shownName}'s profile picture`}
+                className="shrink-0 rounded-full active:scale-95 transition-transform"
               >
-                {statusLine}
-              </div>
-            </div>
-          </button>
-        </div>
+                <Avatar
+                  name={shownName}
+                  initials={contact.initials}
+                  avatarUrl={contact.avatarUrl}
+                  accentTone={contact.accentTone}
+                  isOnline={isVisibleOnline}
+                  size="sm"
+                />
+              </button>
+            )}
 
-        <div className="flex items-center gap-0.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              hapticTick(6);
-              setSearchOpen((v) => {
-                if (v) setSearchQuery('');
-                return !v;
-              });
-            }}
-            aria-label="Search in conversation"
-            className={`w-10 h-11 rounded-full flex items-center justify-center hover:bg-[var(--shush-surface)] active:scale-95 transition-all ${
-              searchOpen ? 'text-[var(--shush-accent)]' : 'text-[var(--shush-fg)]'
-            }`}
-          >
-            <Search className="w-[18px] h-[18px]" />
-          </button>
-          <button
-            type="button"
-            onClick={() => onStartCall(contact.id, 'voice')}
-            aria-label="Voice call"
-            className="w-10 h-11 rounded-full flex items-center justify-center text-[var(--shush-fg)] hover:bg-[var(--shush-surface)] active:scale-95 transition-all"
-          >
-            <ShushCallsIcon className="w-[19px] h-[19px]" />
-          </button>
-          <button
-            type="button"
-            onClick={() => onStartCall(contact.id, 'video')}
-            aria-label="Video call"
-            className="w-10 h-11 rounded-full flex items-center justify-center text-[var(--shush-fg)] hover:bg-[var(--shush-surface)] active:scale-95 transition-all"
-          >
-            <ShushVideoIcon className="w-[20px] h-[20px]" />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setNickEditDraft(contact.nickname || '');
-              setInfoOpen(true);
-            }}
-            aria-label="Contact info"
-            className="w-10 h-11 rounded-full flex items-center justify-center text-[var(--shush-muted)] hover:bg-[var(--shush-surface)] active:scale-95 transition-all"
-          >
-            <Info className="w-[19px] h-[19px]" />
-          </button>
-        </div>
-      </header>
+            <button
+              type="button"
+              onClick={() => {
+                setNickEditDraft(contact.nickname || '');
+                setInfoOpen(true);
+              }}
+              className="flex items-center min-w-0 flex-1 text-left py-1 pl-2 rounded-xl"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="font-display font-semibold text-[15.5px] leading-tight truncate flex items-center gap-1.5">
+                  <span className="truncate">{shownName}</span>
+                  {disappearingSec > 0 && (
+                    <Timer className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  )}
+                </div>
+                <div
+                  className={`text-[11.5px] truncate leading-tight mt-0.5 ${
+                    contact.isTyping
+                      ? 'text-[var(--shush-accent)] font-medium'
+                      : isVisibleOnline
+                        ? 'text-[var(--shush-secondary)]'
+                        : 'text-[var(--shush-muted)]'
+                  }`}
+                >
+                  {disappearingSec > 0
+                    ? `${statusLine} · Disappears ${formatDisappearingLabel(disappearingSec)}`
+                    : statusLine}
+                </div>
+              </div>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                hapticTick(6);
+                setSearchOpen((v) => {
+                  if (v) setSearchQuery('');
+                  return !v;
+                });
+              }}
+              aria-label="Search in conversation"
+              className={`w-10 h-11 rounded-full flex items-center justify-center hover:bg-[var(--shush-surface)] active:scale-95 transition-all ${
+                searchOpen ? 'text-[var(--shush-accent)]' : 'text-[var(--shush-fg)]'
+              }`}
+            >
+              <Search className="w-[18px] h-[18px]" />
+            </button>
+            {!contact.isSelfNotes && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onStartCall(contact.id, 'voice')}
+                  aria-label="Voice call"
+                  className="w-10 h-11 rounded-full flex items-center justify-center text-[var(--shush-fg)] hover:bg-[var(--shush-surface)] active:scale-95 transition-all"
+                >
+                  <ShushCallsIcon className="w-[19px] h-[19px]" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onStartCall(contact.id, 'video')}
+                  aria-label="Video call"
+                  className="w-10 h-11 rounded-full flex items-center justify-center text-[var(--shush-fg)] hover:bg-[var(--shush-surface)] active:scale-95 transition-all"
+                >
+                  <ShushVideoIcon className="w-[20px] h-[20px]" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setNickEditDraft(contact.nickname || '');
+                setInfoOpen(true);
+              }}
+              aria-label="Contact info"
+              className="w-10 h-11 rounded-full flex items-center justify-center text-[var(--shush-muted)] hover:bg-[var(--shush-surface)] active:scale-95 transition-all"
+            >
+              <Info className="w-[19px] h-[19px]" />
+            </button>
+          </div>
+        </header>
+      )}
 
       {/* Instant In-Conversation Message Search */}
       {searchOpen && (() => {
@@ -1250,6 +1979,36 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                 </span>
               )}
             </div>
+            <button
+              type="button"
+              onClick={() => {
+                hapticTick(6);
+                const el = dateJumpInputRef.current as (HTMLInputElement & { showPicker?: () => void }) | null;
+                if (el?.showPicker) el.showPicker();
+                else el?.click();
+              }}
+              aria-label="Jump to date"
+              title="Jump to date"
+              className="w-8 h-8 rounded-lg bg-[var(--shush-elevated)] text-[var(--shush-fg)] flex items-center justify-center shrink-0"
+            >
+              <Calendar className="w-4 h-4" />
+            </button>
+            <input
+              ref={dateJumpInputRef}
+              type="date"
+              className="sr-only"
+              onChange={(e) => {
+                if (!e.target.value) return;
+                const targetTs = new Date(`${e.target.value}T00:00:00`).getTime();
+                const hit = messages.find((m) => m.timestamp >= targetTs);
+                if (hit) {
+                  jumpToMessage(hit.id);
+                } else {
+                  onNotify('No messages on or after that date.');
+                }
+                e.target.value = '';
+              }}
+            />
             <button
               type="button"
               disabled={total === 0}
@@ -1317,9 +2076,16 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         </div>
       )}
 
-      {/* Message Stream */}
+      {/* Message Stream with Custom Chat Wallpaper & Drag-and-Drop Support */}
       <div
         ref={listContainerRef}
+        style={wallpaperStyle}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!dragOverFiles) setDragOverFiles(true);
+        }}
+        onDragLeave={() => setDragOverFiles(false)}
+        onDrop={handleDropFiles}
         onScroll={(e) => {
           const el = e.currentTarget;
           const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -1331,33 +2097,62 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         }}
         className="flex-1 overflow-y-auto no-scrollbar px-3.5 py-4 space-y-1 relative"
       >
+        {dragOverFiles && (
+          <div className="pointer-events-none sticky inset-0 z-30 h-full min-h-[240px] rounded-3xl border-2 border-dashed border-[var(--shush-accent)] bg-[var(--shush-bg)]/85 backdrop-blur-sm flex flex-col items-center justify-center gap-2">
+            <ImageIcon className="w-9 h-9 text-[var(--shush-accent)]" />
+            <div className="font-display font-bold text-sm text-[var(--shush-fg)]">
+              Drop files or photos to send
+            </div>
+          </div>
+        )}
+
         {messages.length === 0 ? (
           <div className="py-16 text-center px-6">
             <div className="flex justify-center">
-              <Avatar
-                name={contact.displayName}
-                initials={contact.initials}
-                avatarUrl={contact.avatarUrl}
-                accentTone={contact.accentTone}
-                isOnline={isVisibleOnline}
-                size="lg"
-              />
+              {contact.isSelfNotes ? (
+                <div className="w-16 h-16 rounded-full bg-[var(--shush-accent-soft)] border border-[var(--shush-accent)]/35 text-[var(--shush-accent)] flex items-center justify-center">
+                  <Bookmark className="w-7 h-7" />
+                </div>
+              ) : (
+                <Avatar
+                  name={contact.displayName}
+                  initials={contact.initials}
+                  avatarUrl={contact.avatarUrl}
+                  accentTone={contact.accentTone}
+                  isOnline={isVisibleOnline}
+                  size="lg"
+                />
+              )}
             </div>
-            <div className="font-display font-bold text-base mt-3">{contact.displayName}</div>
+            <div className="font-display font-bold text-base mt-3">{shownName}</div>
             <p className="text-xs text-[var(--shush-muted)] mt-1">
-              Messages and calls here stay strictly between the two of you.
+              {contact.isSelfNotes
+                ? 'Save private notes, links, voice memos, photos, and files encrypted on your device.'
+                : 'Messages and calls here stay strictly between the two of you.'}
             </p>
           </div>
         ) : (
           messages.map((msg, idx) => {
             const prev = messages[idx - 1];
             const next = messages[idx + 1];
+            const showDayHeader = idx === 0 || (prev && isDifferentCalendarDay(prev.timestamp, msg.timestamp));
             const samePrev =
-              prev && prev.sender === msg.sender && msg.timestamp - prev.timestamp < 3 * 60 * 1000;
+              !showDayHeader &&
+              prev &&
+              prev.type !== 'call-event' &&
+              msg.type !== 'call-event' &&
+              prev.sender === msg.sender &&
+              msg.timestamp - prev.timestamp < 3 * 60 * 1000;
             const sameNext =
-              next && next.sender === msg.sender && next.timestamp - msg.timestamp < 3 * 60 * 1000;
+              next &&
+              next.type !== 'call-event' &&
+              msg.type !== 'call-event' &&
+              !isDifferentCalendarDay(msg.timestamp, next.timestamp) &&
+              next.sender === msg.sender &&
+              next.timestamp - msg.timestamp < 3 * 60 * 1000;
             const isMe = msg.sender === 'me';
             const isSwiping = swipeMsgId === msg.id;
+            const isMultiSelected = multiSelectIds.includes(msg.id);
             const reactionEntries = Object.entries(msg.reactions || {}).filter(
               ([, list]) => list.length > 0
             );
@@ -1374,16 +2169,79 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
             const isFramelessMedia =
               !isPinned &&
               !msg.replyTo &&
+              !msg.viewOnce &&
               ((msg.type === 'sticker' && !msg.attachment?.sharedPack) ||
                 msg.type === 'gif' ||
                 msg.type === 'sketch' ||
+                msg.type === 'video-note' ||
                 (msg.type === 'image' && !msg.text) ||
                 (isVideoFile && Boolean(imgSrc)));
             const translation = msgTranslations[msg.id];
             const isTranslatingThis = translatingMsgId === msg.id;
 
+            // Centered In-Chat Call Event Bubble
+            if (msg.type === 'call-event' && msg.callEvent) {
+              const ce = msg.callEvent;
+              const isMissed =
+                ce.direction === 'missed' ||
+                ce.endReason === 'declined' ||
+                ce.endReason === 'no-answer';
+              return (
+                <React.Fragment key={msg.id}>
+                  {showDayHeader && (
+                    <div className="my-3 flex items-center justify-center select-none">
+                      <span className="text-[11px] font-medium text-[var(--shush-muted)] tracking-wide">
+                        {formatDaySeparator(msg.timestamp)}
+                      </span>
+                    </div>
+                  )}
+                  <div data-msg-id={msg.id} className="my-2.5 flex justify-center select-none">
+                    <button
+                      type="button"
+                      onClick={() => onStartCall(contact.id, ce.mode)}
+                      className="px-3.5 py-2 rounded-2xl bg-[var(--shush-surface)]/90 border border-[var(--shush-border)] flex items-center gap-2.5 active:scale-95 transition-transform"
+                    >
+                      <div
+                        className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
+                          isMissed
+                            ? 'bg-rose-500/15 text-rose-400'
+                            : 'bg-[var(--shush-accent-soft)] text-[var(--shush-accent)]'
+                        }`}
+                      >
+                        {isMissed ? (
+                          <PhoneMissed className="w-4 h-4" />
+                        ) : ce.mode === 'video' ? (
+                          <Video className="w-4 h-4" />
+                        ) : (
+                          <PhoneCall className="w-4 h-4" />
+                        )}
+                      </div>
+                      <div className="text-left">
+                        <div className="text-[12.5px] font-semibold text-[var(--shush-fg)]">
+                          {isMissed
+                            ? `Missed ${ce.mode} call`
+                            : `${ce.mode === 'video' ? 'Video' : 'Voice'} call`}
+                        </div>
+                        <div className="text-[11px] text-[var(--shush-muted)] font-mono tabular-nums">
+                          {ce.durationSec > 0 ? formatDuration(ce.durationSec) : ce.direction} ·{' '}
+                          {formatShortTime(msg.timestamp)} · Tap to call back
+                        </div>
+                      </div>
+                    </button>
+                  </div>
+                </React.Fragment>
+              );
+            }
+
             return (
               <React.Fragment key={msg.id}>
+                {showDayHeader && (
+                  <div className="my-3 flex items-center justify-center select-none">
+                    <span className="text-[11px] font-medium text-[var(--shush-muted)] tracking-wide">
+                      {formatDaySeparator(msg.timestamp)}
+                    </span>
+                  </div>
+                )}
                 {msg.id === unreadDividerMsgId && (
                   <div ref={unreadDividerRef} className="my-3 flex items-center justify-center">
                     <span className="px-3.5 py-1 rounded-full bg-[var(--shush-accent-soft)] border border-[var(--shush-accent)]/30 text-[11px] font-semibold text-[var(--shush-accent)] shadow-sm">
@@ -1393,9 +2251,10 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                 )}
               <div
                 data-msg-id={msg.id}
+                onClick={multiSelectIds.length > 0 ? () => toggleMultiSelect(msg.id) : undefined}
                 className={`relative flex flex-col touch-pan-y ${isMe ? 'items-end' : 'items-start'} ${
                   samePrev ? 'mt-0.5' : 'mt-3'
-                }`}
+                } ${isMultiSelected ? 'bg-[var(--shush-accent-soft)]/50 -mx-3.5 px-3.5 py-1 rounded-2xl' : ''}`}
                 onPointerDown={(e) => handlePointerDownMsg(e, msg)}
                 onPointerMove={handlePointerMoveMsg}
                 onPointerUp={handlePointerUpMsg}
@@ -1405,6 +2264,12 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                   setSelectedMsg(msg);
                 }}
               >
+                {multiSelectIds.length > 0 && (
+                  <div className={`mb-1 flex items-center gap-1 text-[11px] font-semibold ${isMultiSelected ? 'text-[var(--shush-accent)]' : 'text-[var(--shush-muted)]'}`}>
+                    {isMultiSelected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                  </div>
+                )}
+
                 {isSwiping && Math.abs(swipeDx) > 14 && (
                   <div
                     style={{ opacity: Math.min(1, Math.abs(swipeDx) / 36) }}
@@ -1537,8 +2402,48 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                     </div>
                   )}
 
+                  {/* View-Once Protected Photo Card */}
+                  {msg.type === 'image' && msg.viewOnce && (
+                    <button
+                      type="button"
+                      disabled={msg.viewOnceOpened || !imgSrc}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!msg.viewOnceOpened && imgSrc) {
+                          hapticTick(10);
+                          setLightboxMsg(msg);
+                        }
+                      }}
+                      className={`flex items-center gap-2.5 min-w-[180px] py-1 text-left ${
+                        msg.viewOnceOpened ? 'opacity-60' : 'active:opacity-80'
+                      }`}
+                    >
+                      <div
+                        className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
+                          msg.viewOnceOpened
+                            ? 'bg-black/15'
+                            : isMe
+                              ? 'bg-black/20'
+                              : 'bg-[var(--shush-accent-soft)] text-[var(--shush-accent)]'
+                        }`}
+                      >
+                        <EyeOff className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-[13.5px] font-semibold">
+                          {msg.viewOnceOpened ? 'Opened' : 'Photo · View once'}
+                        </div>
+                        <div className="text-[11px] opacity-75">
+                          {msg.viewOnceOpened
+                            ? 'Media removed after viewing'
+                            : 'Tap to view once'}
+                        </div>
+                      </div>
+                    </button>
+                  )}
+
                   {/* 3-Stage Progressive Light + Resumable HD Photo — Frameless, zero extra outline */}
-                  {msg.type === 'image' && msg.attachment && (
+                  {msg.type === 'image' && msg.attachment && !msg.viewOnce && (
                     <div
                       className={`relative overflow-hidden rounded-[20px] ${
                         isFramelessMedia ? '' : 'mb-1.5'
@@ -1607,135 +2512,698 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                   )}
 
                   {/* Inline Frameless Video Player (zero extra outlines!) */}
-                  {isVideoFile && msg.attachment && imgSrc && (
-                    <div className="relative overflow-hidden rounded-[20px] max-w-[268px]">
-                      <video
-                        src={imgSrc}
-                        controls
-                        playsInline
-                        preload="metadata"
-                        onClick={(e) => e.stopPropagation()}
-                        className="w-full max-h-72 rounded-[20px] block bg-black"
-                      />
-                      {isFramelessMedia && !sameNext && (
-                        <div className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-black/55 backdrop-blur-sm text-white text-[10px] font-mono tabular-nums inline-flex items-center gap-1 pointer-events-none">
-                          <span>{formatShortTime(msg.timestamp)}</span>
-                          {isMe && (
-                            <span className="inline-flex items-center">
-                              {msg.status === 'queued' && <Clock className="w-3 h-3 text-amber-200" />}
-                              {msg.status === 'sent' && <Check className="w-3 h-3" />}
-                              {msg.status === 'delivered' && <CheckCheck className="w-3 h-3" />}
-                              {msg.status === 'read' && <CheckCheck className="w-3 h-3 text-[#7BF7E8]" />}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* File Attachment (or Video not yet downloaded) */}
-                  {msg.type === 'file' && msg.attachment && !(isVideoFile && imgSrc) && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        requestMediaDownload(msg, 'file');
-                      }}
-                      className={`w-full mb-1.5 p-2.5 rounded-xl flex items-center gap-3 text-left ${
-                        isMe ? 'bg-black/15' : 'bg-[var(--shush-surface)]'
-                      }`}
-                    >
-                      <div
-                        className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                          isMe
-                            ? 'bg-current/15 text-[var(--shush-bubble-out-fg)]'
-                            : 'bg-[var(--shush-accent-soft)] text-[var(--shush-accent)]'
-                        }`}
-                      >
-                        {isVideoFile ? <Play className="w-5 h-5" /> : <FileText className="w-5 h-5" />}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold truncate">{msg.attachment.fileName}</div>
-                        <div className="text-[11px] opacity-75 font-mono tabular-nums">
-                          {isDownloading
-                            ? typeof hdProg === 'number' && hdProg > 0
-                              ? `Downloading ${Math.round(hdProg * 100)}%`
-                              : 'Downloading...'
-                            : `${formatBytes(msg.attachment.fileSizeBytes)}${msg.attachment.savedToDevice ? ' · Saved' : ''}`}
-                        </div>
-                      </div>
-                      <Download className="w-4 h-4 opacity-80 shrink-0" />
-                    </button>
-                  )}
-
-                  {/* Real Voice Message Player */}
-                  {msg.type === 'voice' && msg.voiceNote && (
-                    <div className="flex items-center gap-2.5 min-w-[215px] py-0.5">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setPlayingVoiceId(isPlaying ? null : msg.id);
-                        }}
-                        aria-label={isPlaying ? 'Pause' : 'Play'}
-                        className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
-                          isMe
-                            ? 'bg-black/18 text-[var(--shush-bubble-out-fg)]'
-                            : 'shush-brand-gradient text-[var(--shush-accent-fg)]'
-                        }`}
-                      >
-                        {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
-                      </button>
-
-                      <div className="flex-1 flex flex-col gap-1">
-                        <div className="flex items-end gap-[2px] h-7">
-                          {msg.voiceNote.waveform.map((amp, wIdx) => {
-                            const ratio = wIdx / msg.voiceNote!.waveform.length;
-                            const filled = ratio <= prog;
-                            return (
-                              <div
-                                key={wIdx}
-                                style={{ height: `${Math.max(16, Math.round(amp * 100))}%` }}
-                                className={`flex-1 rounded-full transition-colors ${
-                                  filled
-                                    ? isMe
-                                      ? 'bg-current'
-                                      : 'bg-[var(--shush-accent)]'
-                                    : isMe
-                                      ? 'bg-current/30'
-                                      : 'bg-[var(--shush-muted)]/35'
-                                }`}
-                              />
-                            );
-                          })}
-                        </div>
-                        <div className="flex items-center justify-between text-[10px] font-mono tabular-nums opacity-85">
-                          <span>0:{String(msg.voiceNote.durationSec).padStart(2, '0')}</span>
+                  {isVideoFile && msg.attachment && imgSrc && (() => {
+                    const att = msg.attachment;
+                    const isP2PActive =
+                      att.transferMode === 'p2p' &&
+                      att.transferState &&
+                      att.transferState !== 'completed';
+                    const tPct = Math.round((att.transferProgress || 0) * 100);
+                    const speedText = formatTransferSpeed(att.transferSpeedBps);
+                    return (
+                      <div className="relative overflow-hidden rounded-[20px] max-w-[268px] bg-black">
+                        <video
+                          src={imgSrc}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          onClick={(e) => e.stopPropagation()}
+                          className="w-full max-h-72 rounded-[20px] block bg-black"
+                        />
+                        {att.localMediaId && (
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setVoiceSpeed((s) => (s === 1 ? 1.5 : s === 1.5 ? 2 : 1));
+                              hapticTick(8);
+                              setPreviewFileMsgId(msg.id);
                             }}
-                            className={`px-1.5 py-0.5 rounded font-semibold ${
-                              isMe ? 'bg-black/18 text-[var(--shush-bubble-out-fg)]' : 'bg-[var(--shush-bg)]/60'
+                            aria-label="Open video preview and save options"
+                            className="absolute top-2 left-2 h-8 px-2.5 rounded-full bg-black/60 backdrop-blur-sm text-white text-[11px] font-medium inline-flex items-center gap-1 active:scale-95 transition-transform"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>Open</span>
+                          </button>
+                        )}
+                        {isFramelessMedia && !sameNext && (
+                          <div className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-black/55 backdrop-blur-sm text-white text-[10px] font-mono tabular-nums inline-flex items-center gap-1 pointer-events-none">
+                            <span>{formatShortTime(msg.timestamp)}</span>
+                            {isMe && (
+                              <span className="inline-flex items-center">
+                                {msg.status === 'queued' && <Clock className="w-3 h-3 text-amber-200" />}
+                                {msg.status === 'sent' && <Check className="w-3 h-3" />}
+                                {msg.status === 'delivered' && <CheckCheck className="w-3 h-3" />}
+                                {msg.status === 'read' && <CheckCheck className="w-3 h-3 text-[#7BF7E8]" />}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {isP2PActive && att.transferId && (
+                          <div className="px-3 py-2 bg-black/80 text-white space-y-1.5">
+                            <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                              <span className="truncate">
+                                {att.transferState === 'transferring'
+                                  ? `Sending ${tPct}%${speedText ? ` · ${speedText}` : ''}`
+                                  : att.transferState === 'connecting'
+                                    ? 'Connecting P2P…'
+                                    : att.transferState === 'waiting-peer'
+                                      ? `Waiting for ${shownName}…`
+                                      : att.transferState === 'paused'
+                                        ? `Paused (${tPct}%)`
+                                        : att.transferState === 'canceled'
+                                          ? 'Canceled'
+                                          : 'Interrupted'}
+                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {(att.transferState === 'transferring' ||
+                                  att.transferState === 'connecting' ||
+                                  att.transferState === 'waiting-peer') && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onPauseP2PTransfer(att.transferId!);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-white/15 text-[10.5px] font-sans font-medium"
+                                  >
+                                    Pause
+                                  </button>
+                                )}
+                                {(att.transferState === 'paused' || att.transferState === 'failed') && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onResumeP2PTransfer(att.transferId!);
+                                    }}
+                                    className="px-2 py-0.5 rounded bg-[var(--shush-accent)] text-[var(--shush-accent-fg)] text-[10.5px] font-sans font-semibold"
+                                  >
+                                    Resume
+                                  </button>
+                                )}
+                                {att.transferState !== 'canceled' && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onCancelP2PTransfer(att.transferId!);
+                                    }}
+                                    aria-label="Cancel video transfer"
+                                    className="p-0.5 text-white/75"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="w-full h-1 rounded-full bg-white/20 overflow-hidden">
+                              <div
+                                style={{ width: `${Math.max(4, tPct)}%` }}
+                                className="h-full rounded-full bg-[var(--shush-accent)] transition-all duration-200"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Zero-Server P2P & Vault File Attachment Card */}
+                  {msg.type === 'file' && msg.attachment && !(isVideoFile && imgSrc) && (() => {
+                    const att = msg.attachment;
+                    const isP2P = att.transferMode === 'p2p';
+                    const tState = att.transferState;
+                    const tPct = Math.round((att.transferProgress || 0) * 100);
+                    const speedText = formatTransferSpeed(att.transferSpeedBps);
+                    const etaText = formatTransferEta(att.transferEtaSec);
+                    const hasLocal = Boolean(att.localMediaId);
+                    const showProgressBar =
+                      isP2P &&
+                      (tState === 'transferring' ||
+                        tState === 'connecting' ||
+                        tState === 'waiting-peer' ||
+                        tState === 'paused');
+                    const canPause =
+                      isP2P &&
+                      Boolean(att.transferId) &&
+                      (tState === 'transferring' || tState === 'connecting' || tState === 'waiting-peer');
+                    const canResume =
+                      isP2P && Boolean(att.transferId) && (tState === 'paused' || tState === 'failed');
+                    const canCancel =
+                      isP2P &&
+                      Boolean(att.transferId) &&
+                      tState !== 'completed' &&
+                      tState !== 'canceled';
+
+                    const subtitle = (() => {
+                      if (isP2P) {
+                        if (tState === 'transferring') {
+                          return [
+                            formatBytes(att.fileSizeBytes),
+                            `${tPct}%`,
+                            speedText,
+                            etaText,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ');
+                        }
+                        if (tState === 'connecting') {
+                          return `${formatBytes(att.fileSizeBytes)} · Connecting P2P…`;
+                        }
+                        if (tState === 'waiting-peer') {
+                          return `${formatBytes(att.fileSizeBytes)} · Waiting for ${shownName}…`;
+                        }
+                        if (tState === 'paused') {
+                          return `${formatBytes(att.fileSizeBytes)} · Paused (${tPct}%)`;
+                        }
+                        if (tState === 'failed') {
+                          return `${formatBytes(att.fileSizeBytes)} · Transfer interrupted`;
+                        }
+                        if (tState === 'canceled') {
+                          return `${formatBytes(att.fileSizeBytes)} · Canceled`;
+                        }
+                        if (hasLocal) {
+                          return `${formatBytes(att.fileSizeBytes)} · Direct P2P${att.savedToDevice ? ' · Saved' : ''}`;
+                        }
+                        if (tState === 'completed') {
+                          return `${formatBytes(att.fileSizeBytes)} · Local copy removed`;
+                        }
+                      }
+                      if (isDownloading) {
+                        return typeof hdProg === 'number' && hdProg > 0
+                          ? `Downloading ${Math.round(hdProg * 100)}%`
+                          : 'Downloading…';
+                      }
+                      return `${formatBytes(att.fileSizeBytes)}${att.savedToDevice ? ' · Saved' : hasLocal ? ' · In Shush' : ''}`;
+                    })();
+
+                    return (
+                      <div
+                        className={`w-full mb-1.5 rounded-xl overflow-hidden ${
+                          isMe ? 'bg-black/15' : 'bg-[var(--shush-surface)]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            requestMediaDownload(msg, 'file');
+                          }}
+                          className="w-full p-2.5 flex items-center gap-3 text-left active:opacity-85 transition-opacity"
+                        >
+                          <div
+                            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                              isMe
+                                ? 'bg-current/15 text-[var(--shush-bubble-out-fg)]'
+                                : 'bg-[var(--shush-accent-soft)] text-[var(--shush-accent)]'
                             }`}
                           >
-                            {voiceSpeed}x
-                          </button>
+                            {isVideoFile ? <Play className="w-5 h-5" /> : <FileText className="w-5 h-5" />}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-semibold truncate">{att.fileName}</div>
+                            <div className="text-[11px] opacity-80 font-mono tabular-nums truncate mt-0.5">
+                              {subtitle}
+                            </div>
+                          </div>
+                          {hasLocal ? (
+                            <Eye className="w-4 h-4 opacity-85 shrink-0" />
+                          ) : (
+                            <Download className="w-4 h-4 opacity-80 shrink-0" />
+                          )}
+                        </button>
+
+                        {showProgressBar && (
+                          <div className="px-2.5 pb-2">
+                            <div className="w-full h-1.5 rounded-full bg-black/20 overflow-hidden">
+                              <div
+                                style={{
+                                  width: `${Math.max(tState === 'connecting' ? 8 : 2, tPct)}%`,
+                                }}
+                                className={`h-full rounded-full transition-all duration-200 ${
+                                  tState === 'paused'
+                                    ? 'bg-amber-400'
+                                    : isMe
+                                      ? 'bg-current'
+                                      : 'bg-[var(--shush-accent)]'
+                                }`}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {(canPause || canResume || canCancel) && att.transferId && (
+                          <div className="px-2.5 pb-2 flex items-center gap-2">
+                            {canPause && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  hapticTick(8);
+                                  onPauseP2PTransfer(att.transferId!);
+                                }}
+                                className={`h-8 px-3 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1.5 active:scale-95 transition-transform ${
+                                  isMe
+                                    ? 'bg-black/20 text-[var(--shush-bubble-out-fg)]'
+                                    : 'bg-[var(--shush-elevated)] text-[var(--shush-fg)]'
+                                }`}
+                              >
+                                <Pause className="w-3.5 h-3.5" />
+                                <span>Pause</span>
+                              </button>
+                            )}
+                            {canResume && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  hapticTick(8);
+                                  onResumeP2PTransfer(att.transferId!);
+                                }}
+                                className={`h-8 px-3 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1.5 active:scale-95 transition-transform ${
+                                  isMe
+                                    ? 'bg-black/25 text-[var(--shush-bubble-out-fg)]'
+                                    : 'bg-[var(--shush-accent-soft)] text-[var(--shush-accent)]'
+                                }`}
+                              >
+                                <Play className="w-3.5 h-3.5" />
+                                <span>{tState === 'failed' ? 'Retry' : 'Resume'}</span>
+                              </button>
+                            )}
+                            {canCancel && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  hapticTick(8);
+                                  onCancelP2PTransfer(att.transferId!);
+                                }}
+                                className="h-8 px-2.5 rounded-lg text-[11px] font-medium opacity-75 hover:opacity-100 inline-flex items-center gap-1 active:scale-95 transition-transform"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                                <span>Cancel</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Real Voice Message Player with Scrubbing & Retry Recovery */}
+                  {msg.type === 'voice' && msg.voiceNote && (() => {
+                    const vn = msg.voiceNote;
+                    const isVoiceRetrying =
+                      Boolean(retryingVoiceIds[msg.id]) || vn.downloadState === 'downloading';
+                    const isVoiceFailed = vn.downloadState === 'failed';
+                    const currentSec = Math.round(prog * vn.durationSec);
+                    return (
+                      <div className="flex items-center gap-2.5 min-w-[225px] py-0.5">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isVoiceFailed) {
+                              setRetryingVoiceIds((p) => ({ ...p, [msg.id]: true }));
+                              void onRetryVoiceDownload(contact.id, msg.id).then((url) => {
+                                setRetryingVoiceIds((p) => ({ ...p, [msg.id]: false }));
+                                if (url) {
+                                  if (vn.mediaLocalId) {
+                                    setResolvedMedia((prev) => ({ ...prev, [vn.mediaLocalId!]: url }));
+                                  }
+                                  setPlayingVoiceId(msg.id);
+                                }
+                              });
+                              return;
+                            }
+                            setPlayingVoiceId(isPlaying ? null : msg.id);
+                          }}
+                          aria-label={isVoiceFailed ? 'Retry download' : isPlaying ? 'Pause' : 'Play'}
+                          className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 active:scale-95 transition-transform ${
+                            isMe
+                              ? 'bg-black/18 text-[var(--shush-bubble-out-fg)]'
+                              : 'shush-brand-gradient text-[var(--shush-accent-fg)]'
+                          }`}
+                        >
+                          {isVoiceRetrying ? (
+                            <RefreshCw className="w-4 h-4 animate-spin" />
+                          ) : isVoiceFailed ? (
+                            <RefreshCw className="w-4 h-4" />
+                          ) : isPlaying ? (
+                            <Pause className="w-4 h-4" />
+                          ) : (
+                            <Play className="w-4 h-4 ml-0.5" />
+                          )}
+                        </button>
+
+                        <div className="flex-1 flex flex-col gap-1 min-w-0">
+                          <div
+                            role="slider"
+                            aria-label="Voice message seek bar"
+                            aria-valuemin={0}
+                            aria-valuemax={vn.durationSec}
+                            aria-valuenow={currentSec}
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              scrubbingVoiceIdRef.current = msg.id;
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                              scrubVoiceAtPointer(e, msg.id, vn.durationSec);
+                            }}
+                            onPointerMove={(e) => {
+                              if (scrubbingVoiceIdRef.current !== msg.id) return;
+                              e.stopPropagation();
+                              scrubVoiceAtPointer(e, msg.id, vn.durationSec);
+                            }}
+                            onPointerUp={(e) => {
+                              if (scrubbingVoiceIdRef.current === msg.id) {
+                                e.stopPropagation();
+                                scrubbingVoiceIdRef.current = null;
+                              }
+                            }}
+                            onPointerCancel={() => {
+                              if (scrubbingVoiceIdRef.current === msg.id) {
+                                scrubbingVoiceIdRef.current = null;
+                              }
+                            }}
+                            className="flex items-end gap-[2px] h-7 cursor-pointer touch-none py-0.5"
+                          >
+                            {vn.waveform.map((amp, wIdx) => {
+                              const ratio = wIdx / Math.max(1, vn.waveform.length);
+                              const filled = ratio <= prog;
+                              return (
+                                <div
+                                  key={wIdx}
+                                  style={{ height: `${Math.max(18, Math.round(amp * 100))}%` }}
+                                  className={`flex-1 rounded-full transition-colors ${
+                                    filled
+                                      ? isMe
+                                        ? 'bg-current'
+                                        : 'bg-[var(--shush-accent)]'
+                                      : isMe
+                                        ? 'bg-current/30'
+                                        : 'bg-[var(--shush-muted)]/35'
+                                  }`}
+                                />
+                              );
+                            })}
+                          </div>
+                          <div className="flex items-center justify-between text-[10.5px] font-mono tabular-nums opacity-85">
+                            <span>
+                              {isVoiceRetrying
+                                ? 'Loading…'
+                                : isVoiceFailed
+                                  ? 'Tap to retry'
+                                  : isPlaying || prog > 0.01
+                                    ? `${formatDuration(currentSec)} / ${formatDuration(vn.durationSec)}`
+                                    : formatDuration(vn.durationSec)}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  hapticTick(6);
+                                  if (vn.transcript) {
+                                    setExpandedTranscripts((prev) => ({
+                                      ...prev,
+                                      [msg.id]: !prev[msg.id],
+                                    }));
+                                  } else {
+                                    onSaveVoiceTranscript(
+                                      contact.id,
+                                      msg.id,
+                                      'Transcript unavailable for this recording (live speech capture runs while recording).'
+                                    );
+                                    setExpandedTranscripts((prev) => ({
+                                      ...prev,
+                                      [msg.id]: true,
+                                    }));
+                                  }
+                                }}
+                                aria-label="Toggle voice transcript"
+                                className={`px-1.5 py-0.5 rounded font-sans font-semibold ${
+                                  expandedTranscripts[msg.id]
+                                    ? 'bg-[var(--shush-accent)] text-[var(--shush-accent-fg)]'
+                                    : isMe
+                                      ? 'bg-black/18 text-[var(--shush-bubble-out-fg)]'
+                                      : 'bg-[var(--shush-bg)]/60'
+                                }`}
+                              >
+                                Aa
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setVoiceSpeed((s) => (s === 1 ? 1.5 : s === 1.5 ? 2 : 1));
+                                }}
+                                className={`px-1.5 py-0.5 rounded font-semibold ${
+                                  isMe ? 'bg-black/18 text-[var(--shush-bubble-out-fg)]' : 'bg-[var(--shush-bg)]/60'
+                                }`}
+                              >
+                                {voiceSpeed}x
+                              </button>
+                            </div>
+                          </div>
                         </div>
                       </div>
+                    );
+                  })()}
+
+                  {/* Voice Transcript Inline Box */}
+                  {msg.type === 'voice' && msg.voiceNote?.transcript && expandedTranscripts[msg.id] && (
+                    <div
+                      className={`mt-2 pt-2 border-t text-[12.5px] leading-snug ${
+                        isMe ? 'border-current/20 opacity-95' : 'border-[var(--shush-border)] text-[var(--shush-fg)]'
+                      }`}
+                    >
+                      {msg.voiceNote.transcript}
                     </div>
                   )}
 
+                  {/* Circular Round Video Note */}
+                  {msg.type === 'video-note' && msg.videoNote && (() => {
+                    const vnSrc =
+                      msg.videoNote.videoDataUrl ||
+                      (msg.videoNote.localMediaId ? resolvedMedia[msg.videoNote.localMediaId] : undefined);
+                    const isPlayingVn = playingVideoNoteId === msg.id;
+                    const isMutedVn = Boolean(mutedVideoNotes[msg.id]);
+                    return (
+                      <div className="relative w-52 h-52 rounded-full overflow-hidden border-2 border-[var(--shush-accent)]/60 bg-black shadow-lg">
+                        {vnSrc ? (
+                          <video
+                            src={vnSrc}
+                            poster={msg.videoNote.posterDataUrl}
+                            playsInline
+                            loop
+                            muted={isMutedVn}
+                            autoPlay={isPlayingVn}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const vid = e.currentTarget;
+                              if (vid.paused) {
+                                setPlayingVideoNoteId(msg.id);
+                                void vid.play();
+                              } else {
+                                vid.pause();
+                                setPlayingVideoNoteId(null);
+                              }
+                            }}
+                            className="w-full h-full object-cover cursor-pointer"
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-white/70 text-xs">
+                            Loading video…
+                          </div>
+                        )}
+                        <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-full bg-black/65 text-white text-[10.5px] font-mono tabular-nums">
+                          {formatDuration(msg.videoNote.durationSec)}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setMutedVideoNotes((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }));
+                          }}
+                          aria-label={isMutedVn ? 'Unmute video note' : 'Mute video note'}
+                          className="absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-black/60 text-white flex items-center justify-center"
+                        >
+                          {isMutedVn ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Interactive In-Chat Poll */}
+                  {msg.type === 'poll' && msg.poll && (() => {
+                    const totalVotes = msg.poll.options.reduce((sum, o) => sum + o.voterIds.length, 0);
+                    return (
+                      <div className="min-w-[232px] space-y-2 py-0.5">
+                        <div className="flex items-start gap-2">
+                          <BarChart3 className="w-4 h-4 shrink-0 mt-0.5 opacity-85" />
+                          <div className="font-display font-semibold text-[14.5px] leading-snug">
+                            {msg.poll.question}
+                          </div>
+                        </div>
+                        <div className="space-y-1.5">
+                          {msg.poll.options.map((opt) => {
+                            const voted = opt.voterIds.includes('me');
+                            const pct = totalVotes > 0 ? Math.round((opt.voterIds.length / totalVotes) * 100) : 0;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  hapticTick(8);
+                                  onVotePoll(contact.id, msg.id, opt.id);
+                                }}
+                                className={`w-full relative overflow-hidden rounded-xl px-3 py-2 text-left border transition-all active:scale-[0.99] ${
+                                  voted
+                                    ? isMe
+                                      ? 'border-current/60 bg-black/20'
+                                      : 'border-[var(--shush-accent)] bg-[var(--shush-accent-soft)]'
+                                    : isMe
+                                      ? 'border-current/20 bg-black/10'
+                                      : 'border-[var(--shush-border)] bg-[var(--shush-bg)]/50'
+                                }`}
+                              >
+                                <div
+                                  style={{ width: `${pct}%` }}
+                                  className={`absolute inset-y-0 left-0 transition-all duration-300 ${
+                                    isMe ? 'bg-current/15' : 'bg-[var(--shush-accent)]/18'
+                                  }`}
+                                />
+                                <div className="relative z-10 flex items-center justify-between gap-2 text-[13px]">
+                                  <span className="inline-flex items-center gap-1.5 font-medium truncate">
+                                    {voted && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                    <span className="truncate">{opt.text}</span>
+                                  </span>
+                                  <span className="font-mono text-[11px] tabular-nums opacity-85 shrink-0">
+                                    {opt.voterIds.length > 0 ? `${pct}%` : ''}
+                                  </span>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="text-[10.5px] opacity-75 font-mono tabular-nums">
+                          {totalVotes} {totalVotes === 1 ? 'vote' : 'votes'}
+                          {msg.poll.allowMultiple ? ' · Multiple choice' : ''}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Encrypted Location Card */}
+                  {msg.type === 'location' && msg.location && (() => {
+                    const loc = msg.location;
+                    const mapUrl = `https://www.google.com/maps/search/?api=1&query=${loc.latitude},${loc.longitude}`;
+                    return (
+                      <div className="min-w-[224px] space-y-2 py-0.5">
+                        <div className="flex items-center gap-2.5">
+                          <div
+                            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                              isMe
+                                ? 'bg-black/20'
+                                : 'bg-[var(--shush-accent-soft)] text-[var(--shush-accent)]'
+                            }`}
+                          >
+                            <MapPin className="w-5 h-5" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[13.5px] font-semibold truncate">
+                              {loc.label || 'Shared Location'}
+                            </div>
+                            <div className="text-[11px] font-mono tabular-nums opacity-80">
+                              {loc.latitude.toFixed(5)}, {loc.longitude.toFixed(5)}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSecureCopy(`${loc.latitude}, ${loc.longitude}`, 'Coordinates');
+                            }}
+                            className={`h-8 rounded-lg text-[11.5px] font-semibold ${
+                              isMe ? 'bg-black/18' : 'bg-[var(--shush-bg)]/60'
+                            }`}
+                          >
+                            Copy GPS
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveLinkUrl(mapUrl);
+                            }}
+                            className={`h-8 rounded-lg text-[11.5px] font-semibold ${
+                              isMe ? 'bg-black/25' : 'bg-[var(--shush-accent-soft)] text-[var(--shush-accent)]'
+                            }`}
+                          >
+                            Open Map
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Shared Contact Card */}
+                  {msg.type === 'contact-card' && msg.contactCard && (() => {
+                    const card = msg.contactCard;
+                    const alreadyAdded = contacts.some((c) => c.rendezvousId === card.rendezvousId);
+                    return (
+                      <div className="min-w-[224px] space-y-2.5 py-0.5">
+                        <div className="flex items-center gap-2.5">
+                          <Avatar
+                            name={card.displayName}
+                            initials={card.initials || card.displayName.slice(0, 2).toUpperCase()}
+                            avatarUrl={card.avatarUrl}
+                            accentTone={card.accentTone || 'from-cyan-500 to-indigo-500'}
+                            size="sm"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[13.5px] font-semibold truncate">{card.displayName}</div>
+                            <div className="text-[11px] font-mono opacity-80 truncate">{card.handle}</div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            hapticTick(10);
+                            onAddContactFromCard(card);
+                          }}
+                          className={`w-full h-9 rounded-xl text-[12px] font-semibold ${
+                            isMe
+                              ? 'bg-black/22'
+                              : 'bg-[var(--shush-accent-soft)] text-[var(--shush-accent)]'
+                          }`}
+                        >
+                          {alreadyAdded ? 'Open Chat' : 'Add Contact'}
+                        </button>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Rich Formatted Text (Bold, Italic, Strike, Code, Tap-to-Reveal Spoiler, Clickable Links) */}
                   {msg.type !== 'voice' &&
                     msg.type !== 'sticker' &&
                     msg.type !== 'gif' &&
                     msg.type !== 'sketch' &&
+                    msg.type !== 'poll' &&
+                    msg.type !== 'location' &&
+                    msg.type !== 'contact-card' &&
+                    msg.type !== 'video-note' &&
                     msg.text && (
-                      <p className="text-[15.5px] leading-[1.42] whitespace-pre-wrap break-words">
-                        {msg.text}
-                      </p>
+                      <RichMessageText
+                        text={msg.text}
+                        isMine={isMe}
+                        onLinkPress={(url) => setActiveLinkUrl(url)}
+                        className={getChatFontClass(chatFontSize)}
+                      />
                     )}
 
                   {/* On-Demand Inline Message Translation (only shown after user holds message -> Translate) */}
@@ -1782,30 +3250,35 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                     </div>
                   )}
 
-                  {/* Timestamp inside standard bubbles (frameless photos already have a clean overlay pill) */}
-                  {!sameNext && !(isFramelessMedia && msg.type === 'image') && (
-                    <div
-                      className={`mt-1 flex items-center justify-end gap-1.5 text-[10.5px] font-mono tabular-nums ${
-                        isFramelessMedia
-                          ? 'text-[var(--shush-muted)] px-1'
-                          : isMe
-                            ? 'text-[var(--shush-bubble-out-fg)]/75'
-                            : 'text-[var(--shush-muted)]'
-                      }`}
-                    >
-                      <span>{formatShortTime(msg.timestamp)}</span>
-                      {isMe && (
-                        <span className="inline-flex items-center ml-0.5">
-                          {msg.status === 'queued' && <Clock className="w-3.5 h-3.5 opacity-80" />}
-                          {msg.status === 'sent' && <Check className="w-3.5 h-3.5" />}
-                          {msg.status === 'delivered' && <CheckCheck className="w-3.5 h-3.5" />}
-                          {msg.status === 'read' && (
-                            <CheckCheck className="w-3.5 h-3.5 text-[var(--shush-secondary)]" />
-                          )}
-                        </span>
-                      )}
-                    </div>
-                  )}
+                  {/* Timestamp + quiet markers (edited, starred, silent, disappearing) */}
+                  {(!sameNext || msg.editedAt || msg.starred || msg.silent || msg.expiresAt) &&
+                    !(isFramelessMedia && msg.type === 'image') && (
+                      <div
+                        className={`mt-1 flex items-center justify-end gap-1.5 text-[10.5px] font-mono tabular-nums ${
+                          isFramelessMedia
+                            ? 'text-[var(--shush-muted)] px-1'
+                            : isMe
+                              ? 'text-[var(--shush-bubble-out-fg)]/75'
+                              : 'text-[var(--shush-muted)]'
+                        }`}
+                      >
+                        {msg.starred && <Star className="w-2.5 h-2.5 fill-current text-amber-400" />}
+                        {msg.silent && <BellOff className="w-2.5 h-2.5 opacity-80" />}
+                        {msg.expiresAt && <Timer className="w-2.5 h-2.5 opacity-80" />}
+                        {msg.editedAt && <span className="font-sans italic opacity-85">edited</span>}
+                        <span>{formatShortTime(msg.timestamp)}</span>
+                        {isMe && (
+                          <span className="inline-flex items-center ml-0.5">
+                            {msg.status === 'queued' && <Clock className="w-3.5 h-3.5 opacity-80" />}
+                            {msg.status === 'sent' && <Check className="w-3.5 h-3.5" />}
+                            {msg.status === 'delivered' && <CheckCheck className="w-3.5 h-3.5" />}
+                            {msg.status === 'read' && (
+                              <CheckCheck className="w-3.5 h-3.5 text-[var(--shush-secondary)]" />
+                            )}
+                          </span>
+                        )}
+                      </div>
+                    )}
                 </div>
 
                 {reactionEntries.length > 0 && (
@@ -1814,8 +3287,11 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                       <button
                         key={emoji}
                         type="button"
-                        onClick={() => onToggleReaction(contact.id, msg.id, emoji)}
-                        className="h-6 px-1.5 rounded-full bg-[var(--shush-surface)] border border-[var(--shush-border)] text-xs inline-flex items-center gap-0.5 shadow-sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setReactionDetailsTarget(msg);
+                        }}
+                        className="h-6 px-1.5 rounded-full bg-[var(--shush-surface)] border border-[var(--shush-border)] text-xs inline-flex items-center gap-0.5 shadow-sm active:scale-95"
                       >
                         <span>{emoji}</span>
                         {users.length > 1 && <span className="text-[10px] font-mono">{users.length}</span>}
@@ -1854,9 +3330,65 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         </div>
       )}
 
+      {/* Scheduled Messages Strip (quiet native indicator when messages are queued for later) */}
+      {scheduledMessages.length > 0 && (
+        <div className="px-4 py-1.5 bg-[var(--shush-surface)] border-t border-[var(--shush-border)] flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <Clock className="w-3.5 h-3.5 text-[var(--shush-accent)] shrink-0" />
+            <span className="truncate text-[var(--shush-fg)]">
+              <strong className="font-semibold">{scheduledMessages.length} scheduled</strong> · Next at{' '}
+              <span className="font-mono tabular-nums">
+                {new Date(
+                  [...scheduledMessages].sort((a, b) => a.scheduledFor - b.scheduledFor)[0].scheduledFor
+                ).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              </span>
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const first = [...scheduledMessages].sort((a, b) => a.scheduledFor - b.scheduledFor)[0];
+              if (first) onCancelScheduledMessage(first.id);
+            }}
+            className="text-[11px] font-semibold text-rose-400 shrink-0 px-2 py-1"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {/* Editing Message Bar */}
+      <AnimatePresence>
+        {editingMsg && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            className="px-4 py-2 bg-[var(--shush-surface)] border-t border-[var(--shush-border)] flex items-center justify-between gap-3"
+          >
+            <div className="min-w-0 flex-1 pl-2.5 border-l-2 border-[var(--shush-accent)]">
+              <div className="text-xs font-semibold text-[var(--shush-accent)] flex items-center gap-1.5">
+                <Edit3 className="w-3.5 h-3.5" /> Editing message
+              </div>
+              <div className="text-xs text-[var(--shush-muted)] truncate">{editingMsg.text}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingMsg(null);
+                setDraft(readChatDraft(contact.id));
+              }}
+              className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--shush-muted)]"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Quoted Reply Bar */}
       <AnimatePresence>
-        {replyTo && (
+        {replyTo && !editingMsg && (
           <motion.div
             initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
@@ -1982,38 +3514,73 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         } bg-[var(--shush-bg)] border-t border-[var(--shush-border)]`}
       >
         {isRecording ? (
-          <div className="h-12 px-3 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-accent)]/45 flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => stopVoiceRecording(false)}
-              className="w-10 h-10 rounded-full flex items-center justify-center text-rose-400 hover:bg-rose-500/10"
-              aria-label="Cancel recording"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
-            <div className="flex-1 flex items-center gap-2 min-w-0">
-              <span className="text-xs font-mono tabular-nums text-rose-400 font-semibold shrink-0">
-                0:{String(recordingSec).padStart(2, '0')}
-              </span>
-              <div className="flex-1 flex items-end gap-[2px] h-6 overflow-hidden">
-                {recordingBars.map((b, i) => (
-                  <div
-                    key={i}
-                    style={{ height: `${Math.round(b * 100)}%` }}
-                    className="flex-1 bg-[var(--shush-accent)] rounded-full"
-                  />
-                ))}
+          <>
+            {!isRecordingLocked && (
+              <div className="mb-1.5 px-2 flex items-center justify-between text-[11px] text-[var(--shush-muted)] select-none">
+                <span>← Slide left to cancel</span>
+                <span className="inline-flex items-center gap-1 text-[var(--shush-accent)]">
+                  <Lock className="w-3 h-3" /> Slide up to lock
+                </span>
               </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => stopVoiceRecording(true)}
-              className="w-10 h-10 rounded-full shush-brand-gradient text-[var(--shush-accent-fg)] flex items-center justify-center active:scale-95 transition-transform"
-              aria-label="Send voice message"
+            )}
+            <div
+              style={
+                !isRecordingLocked && recordingSlideDx < 0
+                  ? { transform: `translateX(${Math.max(-96, recordingSlideDx)}px)` }
+                  : undefined
+              }
+              className="min-h-[52px] px-2.5 py-1 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-accent)]/45 flex items-center gap-2 transition-transform duration-75"
             >
-              <ShushSendIcon className="w-4 h-4" />
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => stopVoiceRecording(false)}
+                className="w-11 h-11 rounded-full flex items-center justify-center text-rose-400 hover:bg-rose-500/10 shrink-0 active:scale-95 transition-transform"
+                aria-label="Cancel recording"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+              <div className="flex-1 flex items-center gap-2 min-w-0">
+                <span
+                  className={`text-xs font-mono tabular-nums font-semibold shrink-0 ${
+                    isRecordingPaused ? 'text-amber-400' : 'text-rose-400'
+                  }`}
+                >
+                  {formatDuration(recordingSec)}
+                </span>
+                <div className="flex-1 flex items-end gap-[2px] h-6 overflow-hidden">
+                  {recordingBars.map((b, i) => (
+                    <div
+                      key={i}
+                      style={{ height: `${Math.round(b * 100)}%` }}
+                      className={`flex-1 rounded-full transition-colors ${
+                        isRecordingPaused ? 'bg-[var(--shush-muted)]/55' : 'bg-[var(--shush-accent)]'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={togglePauseVoiceRecording}
+                className="w-11 h-11 rounded-full bg-[var(--shush-elevated)] text-[var(--shush-fg)] flex items-center justify-center shrink-0 active:scale-95 transition-transform"
+                aria-label={isRecordingPaused ? 'Resume recording' : 'Pause recording'}
+              >
+                {isRecordingPaused ? (
+                  <ShushMicIcon className="w-4 h-4 text-[var(--shush-accent)]" />
+                ) : (
+                  <Pause className="w-4 h-4" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => stopVoiceRecording(true)}
+                className="w-11 h-11 rounded-full shush-brand-gradient text-[var(--shush-accent-fg)] flex items-center justify-center shrink-0 active:scale-95 transition-transform"
+                aria-label="Send voice message"
+              >
+                <ShushSendIcon className="w-4 h-4" />
+              </button>
+            </div>
+          </>
         ) : (
           <div className="flex items-end gap-2">
             <button
@@ -2071,7 +3638,7 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                     handleSend();
                   }
                 }}
-                placeholder="Message..."
+                placeholder={editingMsg ? 'Edit message...' : 'Message...'}
                 className="w-full py-2.5 px-1 bg-transparent text-[15px] leading-[1.35] resize-none max-h-[108px] focus:outline-none placeholder:text-[var(--shush-muted)]"
               />
               <button
@@ -2093,20 +3660,99 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
             {draft.trim() ? (
               <button
                 type="button"
-                onPointerDown={(e) => e.preventDefault()}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  sendHoldTriggeredRef.current = false;
+                  if (!editingMsg) {
+                    sendHoldTimerRef.current = setTimeout(() => {
+                      sendHoldTriggeredRef.current = true;
+                      hapticTick(14);
+                      setSendOptionsOpen(true);
+                    }, 420);
+                  }
+                }}
+                onPointerUp={() => {
+                  if (sendHoldTimerRef.current) {
+                    clearTimeout(sendHoldTimerRef.current);
+                    sendHoldTimerRef.current = null;
+                  }
+                }}
+                onPointerCancel={() => {
+                  if (sendHoldTimerRef.current) {
+                    clearTimeout(sendHoldTimerRef.current);
+                    sendHoldTimerRef.current = null;
+                  }
+                }}
+                onPointerLeave={() => {
+                  if (sendHoldTimerRef.current) {
+                    clearTimeout(sendHoldTimerRef.current);
+                    sendHoldTimerRef.current = null;
+                  }
+                }}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={handleSend}
-                aria-label="Send"
+                onClick={() => {
+                  if (sendHoldTriggeredRef.current) {
+                    sendHoldTriggeredRef.current = false;
+                    return;
+                  }
+                  handleSend();
+                }}
+                aria-label={editingMsg ? 'Save edit' : 'Send (hold for silent or schedule)'}
                 className="w-11 h-11 rounded-full shush-brand-gradient text-[var(--shush-accent-fg)] flex items-center justify-center shrink-0 active:scale-95 transition-all shush-brand-shadow"
               >
-                <ShushSendIcon className="w-[18px] h-[18px]" />
+                {editingMsg ? <Check className="w-5 h-5" /> : <ShushSendIcon className="w-[18px] h-[18px]" />}
               </button>
             ) : (
               <button
                 type="button"
-                onClick={() => void startVoiceRecording()}
-                aria-label="Record voice message"
-                className="w-11 h-11 rounded-full bg-[var(--shush-accent-soft)] border border-[var(--shush-accent)]/35 text-[var(--shush-accent)] flex items-center justify-center shrink-0 active:scale-95 transition-all"
+                onPointerDown={(e) => {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  micHoldRef.current = {
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    startAt: Date.now(),
+                    active: true,
+                  };
+                  void startVoiceRecording(false);
+                }}
+                onPointerMove={(e) => {
+                  const mh = micHoldRef.current;
+                  if (!mh?.active || !isRecordingRef.current || recordingLockedRef.current) return;
+                  const dx = e.clientX - mh.startX;
+                  const dy = e.clientY - mh.startY;
+                  if (dx < 0) setRecordingSlideDx(dx);
+                  if (dx < -88) {
+                    mh.active = false;
+                    hapticTick(14);
+                    stopVoiceRecording(false);
+                  } else if (dy < -62) {
+                    mh.active = false;
+                    recordingLockedRef.current = true;
+                    setIsRecordingLocked(true);
+                    setRecordingSlideDx(0);
+                    hapticTick(12);
+                  }
+                }}
+                onPointerUp={() => {
+                  const mh = micHoldRef.current;
+                  micHoldRef.current = null;
+                  if (!mh?.active || !isRecordingRef.current) return;
+                  const heldMs = Date.now() - mh.startAt;
+                  if (heldMs < 380) {
+                    // Quick tap locks hands-free recording with Pause/Resume & Send controls
+                    recordingLockedRef.current = true;
+                    setIsRecordingLocked(true);
+                    setRecordingSlideDx(0);
+                  } else if (!recordingLockedRef.current) {
+                    // Hold-and-release sends immediately!
+                    stopVoiceRecording(true);
+                  }
+                }}
+                onPointerCancel={() => {
+                  micHoldRef.current = null;
+                }}
+                aria-label="Hold or tap to record voice message"
+                className="w-11 h-11 rounded-full bg-[var(--shush-accent-soft)] border border-[var(--shush-accent)]/35 text-[var(--shush-accent)] flex items-center justify-center shrink-0 active:scale-95 transition-all touch-none"
               >
                 <ShushMicIcon className="w-5 h-5" />
               </button>
@@ -2123,8 +3769,14 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
           customStickers={customStickers}
           installedPacks={installedStickerPacks}
           onPickEmoji={(ch) => {
-            setDraft((d) => d + ch);
+            handleDraftChange(draft + ch);
             onRecordRecentEmoji(ch);
+          }}
+          onBackspace={() => {
+            setDraft((prev) => {
+              const next = deleteLastGrapheme(prev);
+              return next;
+            });
           }}
           onSendSticker={(url, lbl) => {
             onSendSticker(contact.id, url, lbl);
@@ -2145,7 +3797,7 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         />
       )}
 
-      {/* Real Device Inputs */}
+      {/* Real Device Inputs (Gallery supports multi-pick photos/videos into MediaComposerModal) */}
       <input
         ref={cameraInputRef}
         type="file"
@@ -2158,10 +3810,11 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         ref={galleryInputRef}
         type="file"
         accept="image/*,video/*"
+        multiple
         onChange={handlePhotoFilePicked}
         className="hidden"
       />
-      <input ref={fileInputRef} type="file" onChange={handleGeneralFilePicked} className="hidden" />
+      <input ref={fileInputRef} type="file" multiple onChange={handleGeneralFilePicked} className="hidden" />
 
       {/* Attachment Sheet */}
       <AnimatePresence>
@@ -2281,7 +3934,7 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                   type="button"
                   onClick={() => {
                     setAttachOpen(false);
-                    void startVoiceRecording();
+                    void startVoiceRecording(true);
                   }}
                   className="min-h-[78px] flex flex-col items-center justify-center gap-1.5 py-2.5 px-1 rounded-2xl bg-[var(--shush-elevated)] active:scale-95 transition-transform"
                 >
@@ -2290,10 +3943,62 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                   </div>
                   <span className="text-[11px] font-medium">Voice</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttachOpen(false);
+                    setVideoNoteOpen(true);
+                  }}
+                  className="min-h-[78px] flex flex-col items-center justify-center gap-1.5 py-2.5 px-1 rounded-2xl bg-[var(--shush-elevated)] active:scale-95 transition-transform"
+                >
+                  <div className="w-10 h-10 rounded-full bg-cyan-500/15 text-cyan-400 flex items-center justify-center">
+                    <Video className="w-5 h-5" />
+                  </div>
+                  <span className="text-[11px] font-medium">Video Note</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttachOpen(false);
+                    setPollCreatorOpen(true);
+                  }}
+                  className="min-h-[78px] flex flex-col items-center justify-center gap-1.5 py-2.5 px-1 rounded-2xl bg-[var(--shush-elevated)] active:scale-95 transition-transform"
+                >
+                  <div className="w-10 h-10 rounded-full bg-indigo-500/15 text-indigo-400 flex items-center justify-center">
+                    <BarChart3 className="w-5 h-5" />
+                  </div>
+                  <span className="text-[11px] font-medium">Poll</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttachOpen(false);
+                    setLocationShareOpen(true);
+                  }}
+                  className="min-h-[78px] flex flex-col items-center justify-center gap-1.5 py-2.5 px-1 rounded-2xl bg-[var(--shush-elevated)] active:scale-95 transition-transform"
+                >
+                  <div className="w-10 h-10 rounded-full bg-teal-500/15 text-teal-400 flex items-center justify-center">
+                    <MapPin className="w-5 h-5" />
+                  </div>
+                  <span className="text-[11px] font-medium">Location</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAttachOpen(false);
+                    setContactShareOpen(true);
+                  }}
+                  className="min-h-[78px] flex flex-col items-center justify-center gap-1.5 py-2.5 px-1 rounded-2xl bg-[var(--shush-elevated)] active:scale-95 transition-transform"
+                >
+                  <div className="w-10 h-10 rounded-full bg-orange-500/15 text-orange-400 flex items-center justify-center">
+                    <User className="w-5 h-5" />
+                  </div>
+                  <span className="text-[11px] font-medium">Contact</span>
+                </button>
               </div>
 
               <p className="text-[11px] text-[var(--shush-muted)] text-center">
-                Photos fly fast as light previews with one-tap HD whenever you want full clarity.
+                Tip: Long-press Send to schedule or send silently. Double-tap any message to react ❤️.
               </p>
             </motion.div>
           </motion.div>
@@ -2383,70 +4088,49 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Fullscreen Photo Lightbox */}
-      <AnimatePresence>
-        {lightboxMsg && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="absolute inset-0 z-50 bg-black flex flex-col justify-between"
-          >
-            <div className="px-4 pt-[calc(0.85rem+env(safe-area-inset-top))] pb-3 flex items-center justify-between text-white">
-              <button
-                type="button"
-                onClick={() => setLightboxMsg(null)}
-                className="w-11 h-11 rounded-full bg-white/10 flex items-center justify-center"
-                aria-label="Close photo"
-              >
-                <X className="w-5 h-5" />
-              </button>
-              <div className="flex items-center gap-2">
-                {lightboxMsg.attachment?.hdAvailable && !lightboxMsg.attachment?.hdDownloaded && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const target = lightboxMsg;
-                      setLightboxMsg(null);
-                      requestMediaDownload(target, 'hd-photo');
-                    }}
-                    className="h-10 px-3.5 rounded-full shush-brand-gradient text-[var(--shush-accent-fg)] text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    Get HD
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    const url = getDisplayImageUrl(lightboxMsg);
-                    if (url) {
-                      triggerDeviceDownload(url, lightboxMsg.attachment?.fileName || 'shush_photo.jpg');
-                      onNotify('Saved to device.');
-                    }
-                  }}
-                  className="h-10 px-3.5 rounded-full bg-white/15 text-white text-xs font-medium inline-flex items-center gap-1.5"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Save
-                </button>
-              </div>
-            </div>
-            <div className="flex-1 flex items-center justify-center p-2 overflow-hidden">
-              {getDisplayImageUrl(lightboxMsg) && (
-                <img
-                  src={getDisplayImageUrl(lightboxMsg)}
-                  alt={lightboxMsg.attachment?.fileName || 'Photo'}
-                  className="max-w-full max-h-full object-contain rounded-lg"
-                />
-              )}
-            </div>
-            <div className="px-4 pt-3 pb-[calc(1rem+env(safe-area-inset-bottom))] text-center text-xs text-white/70">
-              {lightboxMsg.attachment?.hdDownloaded ? 'HD quality' : 'Light preview'}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {/* Upgraded Fullscreen Photo Lightbox (Pinch-Zoom, Swipe Gallery, Swipe-Down Dismiss, View-Once Burn) */}
+      {lightboxMsg && (() => {
+        if (lightboxMsg.viewOnce) {
+          const voSrc = getDisplayImageUrl(lightboxMsg);
+          if (!voSrc) return null;
+          return (
+            <PhotoLightboxModal
+              photos={[
+                {
+                  messageId: lightboxMsg.id,
+                  src: voSrc,
+                  caption: lightboxMsg.text || undefined,
+                  senderName: lightboxMsg.sender === 'me' ? 'You' : shownName,
+                  timestamp: lightboxMsg.timestamp,
+                  viewOnce: true,
+                  fileName: lightboxMsg.attachment?.fileName,
+                },
+              ]}
+              initialIndex={0}
+              onViewOnceClosed={(mid) => onMarkViewOnceOpened(contact.id, mid)}
+              onClose={() => setLightboxMsg(null)}
+            />
+          );
+        }
+        const idx = galleryLightboxPhotos.findIndex((p) => p.messageId === lightboxMsg.id);
+        if (idx < 0) return null;
+        return (
+          <PhotoLightboxModal
+            photos={galleryLightboxPhotos}
+            initialIndex={idx}
+            onUpgradeHd={(mid) => {
+              const target = messages.find((m) => m.id === mid);
+              setLightboxMsg(null);
+              if (target) requestMediaDownload(target, 'hd-photo');
+            }}
+            onSaveToDevice={(item) => {
+              triggerDeviceDownload(item.src, item.fileName || 'shush_photo.jpg');
+              onNotify('Saved to device.');
+            }}
+            onClose={() => setLightboxMsg(null)}
+          />
+        );
+      })()}
 
       {/* Long-Press Reactions & Actions */}
       <AnimatePresence>
@@ -2465,7 +4149,7 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
               onClick={(e) => e.stopPropagation()}
               className="space-y-3"
             >
-              <div className="flex items-center justify-around px-3 py-2.5 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)] shadow-xl">
+              <div className="flex items-center justify-around px-2 py-2 rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)] shadow-xl">
                 {REACTION_EMOJIS.map((emoji) => (
                   <button
                     key={emoji}
@@ -2480,9 +4164,21 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                     {emoji}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = selectedMsg;
+                    setSelectedMsg(null);
+                    setEmojiPickerTarget(target);
+                  }}
+                  aria-label="More emoji reactions"
+                  className="w-10 h-10 rounded-full bg-[var(--shush-elevated)] text-[var(--shush-fg)] active:scale-95 transition-transform flex items-center justify-center"
+                >
+                  <Plus className="w-5 h-5" />
+                </button>
               </div>
 
-              <div className="rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)] overflow-hidden divide-y divide-[var(--shush-border)]">
+              <div className="rounded-2xl bg-[var(--shush-surface)] border border-[var(--shush-border)] overflow-hidden divide-y divide-[var(--shush-border)] max-h-[55vh] overflow-y-auto no-scrollbar">
                 <button
                   type="button"
                   onClick={() => {
@@ -2497,6 +4193,38 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                 >
                   <Reply className="w-4 h-4 text-[var(--shush-accent)]" />
                   Reply
+                </button>
+                {selectedMsg.sender === 'me' && selectedMsg.type === 'text' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingMsg(selectedMsg);
+                      setDraft(selectedMsg.text);
+                      setReplyTo(null);
+                      setSelectedMsg(null);
+                      requestAnimationFrame(() => composerInputRef.current?.focus({ preventScroll: true }));
+                    }}
+                    className="w-full h-12 px-4 flex items-center gap-3 text-sm font-medium"
+                  >
+                    <Edit3 className="w-4 h-4 text-[var(--shush-accent)]" />
+                    Edit message
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticTick(8);
+                    onToggleStarMessage(contact.id, selectedMsg.id);
+                    setSelectedMsg(null);
+                  }}
+                  className="w-full h-12 px-4 flex items-center gap-3 text-sm font-medium"
+                >
+                  <Star
+                    className={`w-4 h-4 ${
+                      selectedMsg.starred ? 'text-amber-400 fill-current' : 'text-[var(--shush-accent)]'
+                    }`}
+                  />
+                  {selectedMsg.starred ? 'Unstar message' : 'Star message'}
                 </button>
                 <button
                   type="button"
@@ -2536,11 +4264,46 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                     Copy
                   </button>
                 )}
-                {contacts.length > 1 && (
+                {selectedMsg.text && (
                   <button
                     type="button"
                     onClick={() => {
-                      setForwardingMsg(selectedMsg);
+                      setSelectTextTarget(selectedMsg.text);
+                      setSelectedMsg(null);
+                    }}
+                    className="w-full h-12 px-4 flex items-center gap-3 text-sm font-medium"
+                  >
+                    <Type className="w-4 h-4 text-[var(--shush-muted)]" />
+                    Select text
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMessageInfoTarget(selectedMsg);
+                    setSelectedMsg(null);
+                  }}
+                  className="w-full h-12 px-4 flex items-center gap-3 text-sm font-medium"
+                >
+                  <Info className="w-4 h-4 text-[var(--shush-muted)]" />
+                  Message info
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMultiSelectIds([selectedMsg.id]);
+                    setSelectedMsg(null);
+                  }}
+                  className="w-full h-12 px-4 flex items-center gap-3 text-sm font-medium"
+                >
+                  <CheckSquare className="w-4 h-4 text-[var(--shush-muted)]" />
+                  Select multiple
+                </button>
+                {contacts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForwardingMsgs([selectedMsg]);
                       setSelectedMsg(null);
                     }}
                     className="w-full h-12 px-4 flex items-center gap-3 text-sm font-medium"
@@ -2549,7 +4312,7 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                     Forward
                   </button>
                 )}
-                {selectedMsg.sender === 'me' && (
+                {selectedMsg.sender === 'me' && !contact.isSelfNotes && (
                   <button
                     type="button"
                     onClick={() => {
@@ -2581,14 +4344,14 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Forward Picker */}
+      {/* Forward Picker (supports single or multi-selected messages) */}
       <AnimatePresence>
-        {forwardingMsg && (
+        {forwardingMsgs && forwardingMsgs.length > 0 && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={() => setForwardingMsg(null)}
+            onClick={() => setForwardingMsgs(null)}
             className="absolute inset-0 z-40 bg-black/55 backdrop-blur-xs flex items-end"
           >
             <motion.div
@@ -2599,7 +4362,9 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
               className="w-full rounded-t-3xl bg-[var(--shush-surface)] border-t border-[var(--shush-border)] px-5 pt-3 pb-[calc(1.5rem+env(safe-area-inset-bottom))] max-h-[65%] overflow-y-auto"
             >
               <div className="w-10 h-1.5 rounded-full bg-[var(--shush-border)] mx-auto mb-4" />
-              <div className="font-display font-semibold text-base mb-3">Forward to</div>
+              <div className="font-display font-semibold text-base mb-3">
+                Forward {forwardingMsgs.length > 1 ? `${forwardingMsgs.length} messages ` : ''}to
+              </div>
               <div className="space-y-1">
                 {contacts
                   .filter((c) => c.id !== contact.id)
@@ -2608,8 +4373,8 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                       key={target.id}
                       type="button"
                       onClick={() => {
-                        onForwardMessage(target.id, forwardingMsg);
-                        setForwardingMsg(null);
+                        forwardingMsgs.forEach((m) => onForwardMessage(target.id, m));
+                        setForwardingMsgs(null);
                       }}
                       className="w-full p-2.5 rounded-xl flex items-center gap-3 hover:bg-[var(--shush-elevated)] text-left"
                     >
@@ -2757,40 +4522,83 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              {/* Quick Chat Hubs: Shared Media, Starred, Wallpaper & Disappearing Timer */}
+              <div className="grid grid-cols-3 gap-2">
                 <button
                   type="button"
-                  onClick={() => onSecureCopy(contact.handle, `${shownName}'s invite`)}
-                  className="h-11 rounded-xl bg-[var(--shush-elevated)] text-xs font-semibold inline-flex items-center justify-center gap-2"
+                  onClick={() => {
+                    setInfoOpen(false);
+                    setSharedMediaTab('media');
+                  }}
+                  className="p-3 rounded-2xl bg-[var(--shush-elevated)] flex flex-col items-center gap-1.5 active:scale-95 transition-transform"
                 >
-                  <Copy className="w-4 h-4 text-[var(--shush-accent)]" />
-                  Copy Contact
+                  <FolderOpen className="w-4 h-4 text-[var(--shush-accent)]" />
+                  <span className="text-[11px] font-semibold">Media &amp; Files</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => onShareInvite(contact.handle, shownName)}
-                  className="h-11 rounded-xl bg-[var(--shush-accent-soft)] text-[var(--shush-accent)] text-xs font-semibold inline-flex items-center justify-center gap-2"
+                  onClick={() => {
+                    setInfoOpen(false);
+                    setSharedMediaTab('starred');
+                  }}
+                  className="p-3 rounded-2xl bg-[var(--shush-elevated)] flex flex-col items-center gap-1.5 active:scale-95 transition-transform"
                 >
-                  <ShushShareIcon className="w-4 h-4" />
-                  Share Contact
+                  <Star className="w-4 h-4 text-amber-400" />
+                  <span className="text-[11px] font-semibold">Starred</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInfoOpen(false);
+                    setAppearanceOpen(true);
+                  }}
+                  className="p-3 rounded-2xl bg-[var(--shush-elevated)] flex flex-col items-center gap-1.5 active:scale-95 transition-transform"
+                >
+                  <Timer className="w-4 h-4 text-[var(--shush-accent)]" />
+                  <span className="text-[11px] font-semibold">
+                    {disappearingSec > 0 ? formatDisappearingLabel(disappearingSec) : 'Timer & BG'}
+                  </span>
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setShowSafetyCode((v) => !v)}
-                className="w-full p-3.5 rounded-2xl bg-[var(--shush-bg)] border border-[var(--shush-border)] text-left"
-              >
-                <div className="flex items-center justify-between text-xs font-medium">
-                  <span>Safety verification code</span>
-                  <span className="text-[var(--shush-accent)]">{showSafetyCode ? 'Hide' : 'View'}</span>
-                </div>
-                {showSafetyCode && (
-                  <div className="mt-2 font-mono text-[11px] leading-relaxed tracking-wider text-[var(--shush-muted)]">
-                    {contact.fingerprint}
+              {!contact.isSelfNotes && (
+                <>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => onSecureCopy(contact.handle, `${shownName}'s invite`)}
+                      className="h-11 rounded-xl bg-[var(--shush-elevated)] text-xs font-semibold inline-flex items-center justify-center gap-2"
+                    >
+                      <Copy className="w-4 h-4 text-[var(--shush-accent)]" />
+                      Copy Contact
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onShareInvite(contact.handle, shownName)}
+                      className="h-11 rounded-xl bg-[var(--shush-accent-soft)] text-[var(--shush-accent)] text-xs font-semibold inline-flex items-center justify-center gap-2"
+                    >
+                      <ShushShareIcon className="w-4 h-4" />
+                      Share Contact
+                    </button>
                   </div>
-                )}
-              </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowSafetyCode((v) => !v)}
+                    className="w-full p-3.5 rounded-2xl bg-[var(--shush-bg)] border border-[var(--shush-border)] text-left"
+                  >
+                    <div className="flex items-center justify-between text-xs font-medium">
+                      <span>Safety verification code</span>
+                      <span className="text-[var(--shush-accent)]">{showSafetyCode ? 'Hide' : 'View'}</span>
+                    </div>
+                    {showSafetyCode && (
+                      <div className="mt-2 font-mono text-[11px] leading-relaxed tracking-wider text-[var(--shush-muted)]">
+                        {contact.fingerprint}
+                      </div>
+                    )}
+                  </button>
+                </>
+              )}
             </motion.div>
           </motion.div>
         )}
@@ -2894,6 +4702,181 @@ export const ChatDetailScreen: React.FC<ChatDetailScreenProps> = ({
           remoteEvent={remoteWatchEvent}
           onEmitSync={(ev) => onEmitWatchSync(contact.id, ev)}
           onClose={() => setWatchOpen(false)}
+        />
+      )}
+
+      {/* In-App Encrypted File Preview Modal (Preview first + Save to Device) */}
+      <AnimatePresence>
+        {(() => {
+          if (!previewFileMsgId) return null;
+          const targetMsg = messages.find((m) => m.id === previewFileMsgId);
+          if (!targetMsg?.attachment?.localMediaId) return null;
+          return (
+            <FilePreviewModal
+              attachment={targetMsg.attachment}
+              localMediaId={targetMsg.attachment.localMediaId}
+              onClose={() => setPreviewFileMsgId(null)}
+              onSavedToDevice={() => onMarkAttachmentSaved(contact.id, targetMsg.id)}
+              onDeleteLocalCopy={() => onRemoveLocalAttachmentCopy(contact.id, targetMsg.id)}
+              onNotify={onNotify}
+            />
+          );
+        })()}
+      </AnimatePresence>
+
+      {/* Pre-Send Media Composer (Multi-pick, Captions, View-Once, Rotate/Crop/Draw/Privacy-Blur) */}
+      {pendingComposerFiles && pendingComposerFiles.length > 0 && (
+        <MediaComposerModal
+          initialFiles={pendingComposerFiles}
+          contactName={shownName}
+          onSend={(items) => void handleSendComposedMedia(items)}
+          onClose={() => setPendingComposerFiles(null)}
+        />
+      )}
+
+      {/* Circular Round Video Note Recorder */}
+      {videoNoteOpen && (
+        <VideoNoteModal
+          contactName={shownName}
+          onSend={(blob, dur, poster) => {
+            setVideoNoteOpen(false);
+            onSendVideoNote(contact.id, blob, dur, poster);
+          }}
+          onClose={() => setVideoNoteOpen(false)}
+        />
+      )}
+
+      {/* In-Chat Poll Creator */}
+      {pollCreatorOpen && (
+        <PollCreatorModal
+          onCreatePoll={(poll) => {
+            setPollCreatorOpen(false);
+            onSendPoll(contact.id, poll);
+          }}
+          onClose={() => setPollCreatorOpen(false)}
+        />
+      )}
+
+      {/* Shared Media / Files / Voice / Links / Starred Hub */}
+      {sharedMediaTab && (
+        <SharedMediaSheet
+          title={shownName}
+          messages={messages}
+          initialTab={sharedMediaTab}
+          onJumpToMessage={(mid) => {
+            setSharedMediaTab(null);
+            setTimeout(() => jumpToMessage(mid), 120);
+          }}
+          onOpenPhoto={(mid) => {
+            const target = messages.find((m) => m.id === mid);
+            setSharedMediaTab(null);
+            if (target) setLightboxMsg(target);
+          }}
+          onOpenFile={(m) => {
+            setSharedMediaTab(null);
+            requestMediaDownload(m, 'file');
+          }}
+          onOpenLink={(url) => {
+            setSharedMediaTab(null);
+            setActiveLinkUrl(url);
+          }}
+          onClose={() => setSharedMediaTab(null)}
+        />
+      )}
+
+      {/* Chat Wallpaper, Text Size & Disappearing Messages Timer */}
+      {appearanceOpen && (
+        <ChatAppearanceSheet
+          wallpaper={activeWallpaper}
+          fontSize={chatFontSize}
+          disappearingTimerSec={disappearingSec}
+          isSelfNotes={contact.isSelfNotes}
+          onChangeWallpaper={(wp, customUrl) => onSetChatWallpaper(contact.id, wp, customUrl)}
+          onChangeFontSize={onSetChatFontSize}
+          onChangeDisappearing={(sec) => onSetDisappearingTimer(contact.id, sec)}
+          onClose={() => setAppearanceOpen(false)}
+        />
+      )}
+
+      {/* Message Delivery Info Sheet */}
+      {messageInfoTarget && (
+        <MessageInfoSheet
+          message={messageInfoTarget}
+          peerName={shownName}
+          onClose={() => setMessageInfoTarget(null)}
+        />
+      )}
+
+      {/* Partial Select Text Sheet */}
+      {selectTextTarget && (
+        <SelectTextSheet
+          text={selectTextTarget}
+          onCopyAll={() => onSecureCopy(selectTextTarget, 'Message')}
+          onClose={() => setSelectTextTarget(null)}
+        />
+      )}
+
+      {/* Full Emoji Reaction Picker */}
+      {emojiPickerTarget && (
+        <EmojiReactionPickerSheet
+          onPick={(emoji) => onToggleReaction(contact.id, emojiPickerTarget.id, emoji)}
+          onClose={() => setEmojiPickerTarget(null)}
+        />
+      )}
+
+      {/* Reaction Details Sheet */}
+      {reactionDetailsTarget && (
+        <ReactionDetailsSheet
+          reactions={reactionDetailsTarget.reactions}
+          peerName={shownName}
+          onToggleMyReaction={(emoji) =>
+            onToggleReaction(contact.id, reactionDetailsTarget.id, emoji)
+          }
+          onClose={() => setReactionDetailsTarget(null)}
+        />
+      )}
+
+      {/* Silent Send & Schedule Message Sheet */}
+      {sendOptionsOpen && (
+        <SendOptionsSheet
+          onSendSilently={() => handleSend({ silent: true })}
+          onSchedule={(scheduledFor) => {
+            const clean = draft.trim();
+            if (!clean) return;
+            onScheduleMessage(contact.id, clean, scheduledFor, replyTo || undefined);
+            setDraft('');
+            writeChatDraft(contact.id, '');
+            setReplyTo(null);
+          }}
+          onClose={() => setSendOptionsOpen(false)}
+        />
+      )}
+
+      {/* Contact Card Share Sheet */}
+      {contactShareOpen && (
+        <ContactShareSheet
+          contacts={contacts}
+          excludeContactId={contact.id}
+          onShareContact={(shared) => onSendContactCard(contact.id, shared)}
+          onClose={() => setContactShareOpen(false)}
+        />
+      )}
+
+      {/* Encrypted Location Share Sheet */}
+      {locationShareOpen && (
+        <LocationShareSheet
+          contactName={shownName}
+          onSendLocation={(loc) => onSendLocation(contact.id, loc)}
+          onClose={() => setLocationShareOpen(false)}
+        />
+      )}
+
+      {/* Native Android Link Action Sheet */}
+      {activeLinkUrl && (
+        <LinkActionSheet
+          url={activeLinkUrl}
+          onCopy={(url) => onSecureCopy(url, 'Link')}
+          onClose={() => setActiveLinkUrl(null)}
         />
       )}
     </motion.div>
